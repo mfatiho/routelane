@@ -1,6 +1,7 @@
-use crate::ui::i18n::Texts;
+use crate::ui::{i18n::Texts, overview::Tone};
 use gtk4::{self as gtk, prelude::*};
 use libadwaita as adw;
+use std::{cell::Cell, rc::Rc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -85,6 +86,134 @@ fn navigation_bar(stack: &gtk::Stack, texts: Texts, labels: bool) -> gtk::Box {
     nav
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndicatorColor {
+    Success,
+    Warning,
+    Error,
+    Dim,
+}
+
+/// Only verified, healthy routing pulses green; every other state is steady.
+pub(crate) fn indicator_style(tone: Tone) -> (IndicatorColor, bool) {
+    match tone {
+        Tone::Good => (IndicatorColor::Success, true),
+        Tone::Warning => (IndicatorColor::Warning, false),
+        Tone::Error => (IndicatorColor::Error, false),
+        Tone::Inactive | Tone::Unknown => (IndicatorColor::Dim, false),
+    }
+}
+
+/// What the dot means, for its tooltip and screen readers. Green means the
+/// local rules are verified, never that the internet is reachable.
+pub(crate) fn indicator_description(tone: Tone, texts: Texts) -> &'static str {
+    match tone {
+        Tone::Good => texts.status_healthy,
+        Tone::Warning => texts.status_degraded,
+        Tone::Error => texts.status_failed,
+        Tone::Inactive => texts.routing_inactive,
+        Tone::Unknown => texts.ux.unknown,
+    }
+}
+
+/// A small status dot next to the routing button in the header bar.
+#[derive(Clone)]
+pub struct StatusIndicator {
+    pub area: gtk::DrawingArea,
+    style: Rc<Cell<(IndicatorColor, bool)>>,
+    pulsing: Rc<Cell<bool>>,
+}
+
+impl StatusIndicator {
+    fn new() -> Self {
+        let area = gtk::DrawingArea::builder()
+            .content_width(12)
+            .content_height(12)
+            .valign(gtk::Align::Center)
+            .accessible_role(gtk::AccessibleRole::Img)
+            .build();
+        area.set_widget_name("routing-indicator");
+        let style = Rc::new(Cell::new((IndicatorColor::Dim, false)));
+        let shown = style.clone();
+        area.set_draw_func(move |widget, cr, width, height| {
+            let (color, pulse) = shown.get();
+            let context = widget.style_context();
+            let named = |name: &str, fallback: (f32, f32, f32)| {
+                context
+                    .lookup_color(name)
+                    .unwrap_or_else(|| gtk::gdk::RGBA::new(fallback.0, fallback.1, fallback.2, 1.0))
+            };
+            let (rgba, alpha) = match color {
+                IndicatorColor::Success => (named("success_color", (0.15, 0.64, 0.41)), 1.0),
+                IndicatorColor::Warning => (named("warning_color", (0.80, 0.55, 0.0)), 1.0),
+                IndicatorColor::Error => (named("error_color", (0.88, 0.11, 0.14)), 1.0),
+                IndicatorColor::Dim => (context.color(), 0.35),
+            };
+            // A slow 2 s pulse between full and ~45 % opacity.
+            let phase = if pulse && animations_enabled() {
+                let seconds = widget
+                    .frame_clock()
+                    .map_or(0.0, |clock| clock.frame_time() as f64 / 1_000_000.0);
+                0.5 + 0.5 * (seconds * std::f64::consts::PI).sin()
+            } else {
+                1.0
+            };
+            let alpha = alpha * (0.45 + 0.55 * phase);
+            let (cx, cy) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
+            let radius = cx.min(cy) - 1.0;
+            cr.set_source_rgba(
+                f64::from(rgba.red()),
+                f64::from(rgba.green()),
+                f64::from(rgba.blue()),
+                f64::from(rgba.alpha()) * alpha,
+            );
+            cr.arc(cx, cy, radius.max(1.0), 0.0, std::f64::consts::TAU);
+            let _ = cr.fill();
+        });
+        Self {
+            area,
+            style,
+            pulsing: Rc::new(Cell::new(false)),
+        }
+    }
+
+    pub fn set_state(&self, tone: Tone, description: &str) {
+        let style = indicator_style(tone);
+        self.style.set(style);
+        self.area.set_tooltip_text(Some(description));
+        self.area
+            .update_property(&[gtk::accessible::Property::Label(description)]);
+        let animate = style.1 && animations_enabled();
+        if animate && !self.pulsing.replace(true) {
+            // Ticks run only while the window is drawn: a hidden window costs nothing.
+            let pulsing = self.pulsing.clone();
+            let style = self.style.clone();
+            self.area.add_tick_callback(move |area, _| {
+                if pulsing.get() && style.get().1 {
+                    area.queue_draw();
+                    glib::Continue(true)
+                } else {
+                    pulsing.set(false);
+                    glib::Continue(false)
+                }
+            });
+        } else if !animate {
+            self.pulsing.set(false);
+        }
+        self.area.queue_draw();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pulsing(&self) -> bool {
+        self.pulsing.get()
+    }
+}
+
+/// Honours the desktop's "reduce animation" setting.
+fn animations_enabled() -> bool {
+    gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations())
+}
+
 fn status_detail<'a>(title: &str, detail: &'a str) -> Option<&'a str> {
     (!detail.is_empty() && title != detail).then_some(detail)
 }
@@ -93,6 +222,7 @@ fn status_detail<'a>(title: &str, detail: &'a str) -> Option<&'a str> {
 pub struct Shell {
     pub root: gtk::Box,
     pub status: adw::WindowTitle,
+    pub indicator: StatusIndicator,
     detail_revealer: gtk::Revealer,
     detail: gtk::Label,
     pub primary: gtk::Button,
@@ -147,6 +277,7 @@ impl Shell {
         Self {
             root,
             status,
+            indicator: StatusIndicator::new(),
             detail_revealer,
             detail,
             primary,
@@ -196,6 +327,24 @@ pub(crate) mod tests {
     use super::*;
     use crate::ui::i18n::LanguageTexts;
     use routelane::config::Language;
+
+    #[test]
+    fn only_verified_healthy_routing_pulses_green() {
+        use crate::ui::overview::Tone;
+        assert_eq!(indicator_style(Tone::Good), (IndicatorColor::Success, true));
+        assert_eq!(
+            indicator_style(Tone::Warning),
+            (IndicatorColor::Warning, false)
+        );
+        assert_eq!(indicator_style(Tone::Error), (IndicatorColor::Error, false));
+        for quiet in [Tone::Inactive, Tone::Unknown] {
+            assert_eq!(
+                indicator_style(quiet),
+                (IndicatorColor::Dim, false),
+                "{quiet:?}"
+            );
+        }
+    }
 
     #[test]
     fn status_detail_is_shown_only_when_it_differs_from_the_title() {

@@ -836,6 +836,11 @@ impl WindowUi {
                 detail
             },
         );
+        let tone = crate::ui::overview::routing_tone(&session);
+        self.shell.indicator.set_state(
+            tone,
+            crate::ui::shell::indicator_description(tone, self.texts),
+        );
         if primary_action_is_suggested(state.primary_action) {
             self.shell.primary.add_css_class("suggested-action");
         } else {
@@ -1099,6 +1104,7 @@ fn build_window_with_repository(
     let header = adw::HeaderBar::new();
     let shell = Shell::new(texts);
     header.set_title_widget(Some(&shell.status));
+    header.pack_start(&shell.indicator.area);
     header.pack_start(&shell.primary);
     let menu = gtk::gio::Menu::new();
     menu.append(Some(texts.ux.preferences), Some("win.preferences"));
@@ -1613,6 +1619,22 @@ pub(crate) mod tests {
             .downcast::<gtk::Label>()
             .unwrap();
         assert!(!label.wraps(), "header action labels do not wrap");
+        // The status dot sits in the header and states only the verified tone.
+        let indicator = &ui.shell.indicator.area;
+        assert!(
+            indicator.is_ancestor(&header),
+            "status dot is in the header"
+        );
+        let tone = crate::ui::overview::routing_tone(&ui.controller.session());
+        assert_eq!(
+            indicator.tooltip_text().as_deref(),
+            Some(crate::ui::shell::indicator_description(tone, ui.texts))
+        );
+        assert_eq!(
+            ui.shell.indicator.is_pulsing(),
+            tone == crate::ui::overview::Tone::Good,
+            "only verified healthy routing pulses"
+        );
     }
 
     fn assert_main_menu_and_dialogs(window: &adw::ApplicationWindow, texts: Texts) {
@@ -3109,6 +3131,7 @@ pub(crate) mod tests {
         narrow_shell.primary.set_label(texts.dashboard.enable);
         let header = adw::HeaderBar::new();
         header.set_title_widget(Some(&narrow_shell.status));
+        header.pack_start(&narrow_shell.indicator.area);
         header.pack_start(&narrow_shell.primary);
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         body.append(&header);
@@ -3126,6 +3149,27 @@ pub(crate) mod tests {
             "overview fits a narrow window"
         );
         drain();
+        {
+            // Healthy routing pulses green; switching away stops the pulse.
+            use crate::ui::overview::Tone;
+            narrow_shell
+                .indicator
+                .set_state(Tone::Good, texts.status_healthy);
+            narrow_shell.primary.set_label(texts.dashboard.disable);
+            narrow_shell.set_status(texts.routing_active, texts.routing_active);
+            drain();
+            assert!(narrow_shell.indicator.is_pulsing());
+            assert!(narrow_shell.indicator.area.is_mapped());
+            screenshot(&narrow, &format!("header-active-{tag}.png"));
+            narrow_shell
+                .indicator
+                .set_state(Tone::Inactive, texts.routing_inactive);
+            narrow_shell.primary.set_label(texts.dashboard.enable);
+            narrow_shell.set_status(texts.routing_inactive, texts.routing_inactive);
+            drain();
+            assert!(!narrow_shell.indicator.is_pulsing());
+            screenshot(&narrow, &format!("header-inactive-{tag}.png"));
+        }
         let shown = find_named(narrow_shell.root.upcast_ref(), "navigation")
             .unwrap()
             .downcast::<adw::Squeezer>()
