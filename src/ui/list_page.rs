@@ -97,7 +97,7 @@ pub struct ListPage {
     pub add: gtk::Button,
     pub search: gtk::SearchEntry,
     pub feedback: gtk::Label,
-    empty: gtk::Label,
+    empty: adw::StatusPage,
     texts: Texts,
     section: Section,
 }
@@ -185,8 +185,14 @@ impl ListPage {
             .build();
         feedback.add_css_class("error");
         root.append(&feedback);
-        let empty = gtk::Label::builder().wrap(true).xalign(0.0).build();
-        empty.add_css_class("dim-label");
+        let empty = adw::StatusPage::new();
+        empty.set_widget_name(&format!("{}-empty-status", section.name()));
+        if !fixed {
+            // A page that scrolls as a whole gives the status page only its
+            // minimum height; keep it whole and compact.
+            empty.add_css_class("compact");
+            empty.set_size_request(-1, 240);
+        }
         let group = adw::PreferencesGroup::new();
         if fixed {
             let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
@@ -218,15 +224,106 @@ impl ListPage {
     }
     pub fn set_empty(&self, no_items: bool, no_matches: bool) {
         self.empty.set_visible(no_items || no_matches);
-        self.empty.set_label(if no_matches && !no_items {
-            self.texts.ux.no_matches
-        } else {
-            match self.section {
-                Section::Applications => self.texts.ux.no_apps,
-                Section::Connections => self.texts.ux.no_connections,
-                Section::Events => self.texts.ux.events,
-                _ => self.texts.ux.no_rules,
+        let (title, icon, description) =
+            empty_state(self.texts, self.section, no_items, no_matches);
+        self.empty.set_title(title);
+        self.empty.set_icon_name(Some(icon));
+        self.empty.set_description(Some(description));
+    }
+}
+
+/// Search feedback only replaces a section's empty state when items exist.
+fn empty_state(
+    texts: Texts,
+    section: Section,
+    no_items: bool,
+    no_matches: bool,
+) -> (&'static str, &'static str, &'static str) {
+    if no_matches && !no_items {
+        return (
+            texts.ux.no_matches_title,
+            "system-search-symbolic",
+            texts.ux.no_matches,
+        );
+    }
+    match section {
+        Section::Applications => (
+            texts.ux.no_apps_title,
+            "application-x-executable-symbolic",
+            texts.ux.no_apps,
+        ),
+        Section::Connections => (
+            texts.ux.no_connections_title,
+            "network-wired-symbolic",
+            texts.ux.no_connections,
+        ),
+        Section::Events => (
+            texts.ux.no_events_title,
+            "document-open-recent-symbolic",
+            texts.usage.events_retention,
+        ),
+        _ => (
+            texts.ux.no_rules_title,
+            "view-list-symbolic",
+            texts.ux.no_rules,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod empty_tests {
+    use super::*;
+    use crate::ui::i18n::LanguageTexts;
+    use routelane::config::Language;
+
+    #[test]
+    fn empty_states_choose_section_titles_icons_and_search_feedback() {
+        for (language, titles, no_matches) in [
+            (
+                Language::Tr,
+                [
+                    "Henüz kural yok",
+                    "Henüz uygulama yok",
+                    "Henüz bağlantı yok",
+                ],
+                "Eşleşen sonuç yok",
+            ),
+            (
+                Language::En,
+                ["No rules yet", "No applications yet", "No connections yet"],
+                "No matches",
+            ),
+        ] {
+            let texts = language.texts();
+            for ((section, icon, description), title) in [
+                (Section::Rules, "view-list-symbolic", texts.ux.no_rules),
+                (
+                    Section::Applications,
+                    "application-x-executable-symbolic",
+                    texts.ux.no_apps,
+                ),
+                (
+                    Section::Connections,
+                    "network-wired-symbolic",
+                    texts.ux.no_connections,
+                ),
+            ]
+            .into_iter()
+            .zip(titles)
+            {
+                assert_eq!(
+                    empty_state(texts, section, true, false),
+                    (title, icon, description)
+                );
+                assert_eq!(
+                    empty_state(texts, section, true, true),
+                    (title, icon, description)
+                );
+                assert_eq!(
+                    empty_state(texts, section, false, true),
+                    (no_matches, "system-search-symbolic", texts.ux.no_matches)
+                );
             }
-        });
+        }
     }
 }

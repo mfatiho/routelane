@@ -154,6 +154,10 @@ pub fn move_rule(profile: &mut Profile, id: &RuleId, direction: ReorderDirection
     true
 }
 
+fn lane_missing(action: u32, lane_count: usize) -> bool {
+    action == 0 && lane_count == 0
+}
+
 pub fn open_rule_editor(
     parent: &adw::ApplicationWindow,
     texts: Texts,
@@ -227,10 +231,28 @@ pub fn open_rule_editor(
     );
     connection_box.append(&connection);
     connection.update_property(&[gtk::accessible::Property::Label(texts.ux.connection)]);
-    connection_box.set_visible(action.selected() == 0);
+    let missing = gtk::Label::builder()
+        .label(texts.ux.lane_missing_note)
+        .xalign(0.0)
+        .wrap(true)
+        .build();
+    missing.set_widget_name("lane-missing-note");
+    missing.add_css_class("dim-label");
+    connection_box.append(&missing);
+    let lane_count = lanes.len();
+    let update_connection = {
+        let connection_box = connection_box.clone();
+        let connection = connection.clone();
+        move |action: &gtk::DropDown| {
+            let no_lane = lane_missing(action.selected(), lane_count);
+            connection_box.set_visible(action.selected() == 0);
+            connection.set_visible(!no_lane);
+            missing.set_visible(no_lane);
+        }
+    };
+    update_connection(&action);
     form.fields.append(&connection_box);
-    action
-        .connect_selected_notify(move |action| connection_box.set_visible(action.selected() == 0));
+    action.connect_selected_notify(update_connection);
     let initial_focus = target.clone();
     let submit_form = form.clone();
     let handler = form.submit.connect_clicked(move |_| {
@@ -321,6 +343,26 @@ pub fn open_rule_editor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_lane_note_only_replaces_a_route_connection() {
+        for (action, lanes, expected) in [(0, 0, true), (0, 1, false), (1, 0, false), (2, 0, false)]
+        {
+            assert_eq!(lane_missing(action, lanes), expected);
+        }
+        let mut profile = profile();
+        profile.lanes.clear();
+        assert_eq!(
+            validate_rule_draft(
+                &profile,
+                &RuleDraft {
+                    target: "example.net".into(),
+                    action: RuleAction::Route("".into())
+                }
+            ),
+            Err(RuleDraftError::MissingLane)
+        );
+    }
+
     fn profile() -> Profile {
         Profile {
             routing: Default::default(),

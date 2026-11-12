@@ -239,7 +239,7 @@ use std::{
 };
 
 /// Shared rendering keeps Overview and the full history's text identical.
-pub fn event_row(text: &EventText, index: usize, expandable: bool) -> gtk::ListBoxRow {
+pub fn event_row(text: &EventText, index: usize, texts: Texts) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.set_activatable(false);
     row.set_selectable(false);
@@ -259,10 +259,9 @@ pub fn event_row(text: &EventText, index: usize, expandable: bool) -> gtk::ListB
         .build();
     let time = gtk::Label::builder().label(&text.time).xalign(0.0).build();
     time.add_css_class("dim-label");
-    if let Some(detail) = text.detail.as_ref().filter(|_| expandable) {
-        let heading = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        heading.append(&title);
-        heading.append(&time);
+    body.append(&title);
+    body.append(&time);
+    if let Some(detail) = text.detail.as_ref() {
         let detail = gtk::Label::builder()
             .label(detail)
             .xalign(0.0)
@@ -272,14 +271,12 @@ pub fn event_row(text: &EventText, index: usize, expandable: bool) -> gtk::ListB
             .build();
         detail.set_widget_name(&format!("event-detail-text-{index}"));
         let expander = gtk::Expander::builder()
-            .label_widget(&heading)
+            .label(texts.technical_details)
+            .expanded(false)
             .child(&detail)
             .build();
         expander.set_widget_name(&format!("event-detail-{index}"));
         body.append(&expander);
-    } else {
-        body.append(&title);
-        body.append(&time);
     }
     row.set_child(Some(&body));
     row
@@ -289,6 +286,7 @@ pub struct EventsPage {
     pub root: gtk::Box,
     pub all: gtk::ToggleButton,
     list: gtk::ListBox,
+    empty: libadwaita::StatusPage,
     category: Rc<Cell<EventCategory>>,
     rendered: RefCell<Vec<EventText>>,
     texts: Texts,
@@ -389,6 +387,13 @@ impl EventsPage {
         list.set_selection_mode(gtk::SelectionMode::None);
         list.add_css_class("boxed-list");
         root.append(&list);
+        let empty = libadwaita::StatusPage::builder()
+            .icon_name("document-open-recent-symbolic")
+            .title(texts.ux.no_events_title)
+            .build();
+        empty.set_widget_name("events-empty-status");
+        root.append(&empty);
+        list.set_visible(false);
         let footer = gtk::Label::builder()
             .label(texts.usage.events_retention)
             .xalign(0.0)
@@ -400,6 +405,7 @@ impl EventsPage {
             root,
             all,
             list,
+            empty,
             category,
             rendered: RefCell::new(vec![]),
             texts,
@@ -424,6 +430,8 @@ impl EventsPage {
             })
             .map(|event| event_text(event, &names, now, self.texts.language))
             .collect();
+        self.empty.set_visible(rows.is_empty());
+        self.list.set_visible(!rows.is_empty());
         if *self.rendered.borrow() == rows {
             return;
         }
@@ -431,7 +439,7 @@ impl EventsPage {
             self.list.remove(&child);
         }
         for (i, text) in rows.iter().enumerate() {
-            self.list.append(&event_row(text, i, true));
+            self.list.append(&event_row(text, i, self.texts));
         }
         *self.rendered.borrow_mut() = rows;
     }

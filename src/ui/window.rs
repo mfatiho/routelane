@@ -319,12 +319,13 @@ impl WindowUi {
         };
         let weak = Rc::downgrade(self);
         let cancelled = Rc::downgrade(self);
-        confirm_destructive_action_with_label(
+        crate::ui::confirm::confirm_action(
             &window,
             self.texts,
             heading,
             &paragraphs.join("\n\n"),
             self.texts.enable_routing,
+            crate::ui::confirm::ENABLE_ROUTING_TONE,
             Rc::new(move || {
                 if let Some(ui) = weak.upgrade() {
                     ui.activate_now(candidate.clone(), true);
@@ -546,12 +547,13 @@ impl WindowUi {
             return;
         };
         let weak = Rc::downgrade(self);
-        confirm_destructive_action_with_label(
+        crate::ui::confirm::confirm_action(
             &window,
             self.texts,
             self.texts.ux.adopt_confirm,
             self.texts.ux.scope_warning,
             self.texts.ux.adopt_confirm,
+            crate::ui::confirm::ADOPT_APPLICATION_TONE,
             Rc::new(move || {
                 if let Some(ui) = weak.upgrade() {
                     ui.controller
@@ -1627,7 +1629,7 @@ pub(crate) mod tests {
             texts,
             "Confirmation test",
             "Cancel must be safe",
-            texts.confirm,
+            texts.delete,
             Rc::new(move || ok.set(ok.get() + 1)),
             Rc::new(move || c.set(c.get() + 1)),
         );
@@ -1637,6 +1639,13 @@ pub(crate) mod tests {
             .filter_map(|w| w.downcast::<gtk::Window>().ok())
             .find(|w| w.title().as_deref() == Some("Confirmation test"))
             .unwrap();
+        assert_confirmation_style(
+            &confirmation,
+            texts,
+            texts.delete,
+            "Confirmation test",
+            true,
+        );
         assert_eq!(
             confirmation
                 .default_widget()
@@ -1694,7 +1703,19 @@ pub(crate) mod tests {
                 .unwrap()
                 .downcast::<gtk::Stack>()
                 .unwrap();
-            let button = find_button(&stack.visible_child().unwrap(), label).unwrap();
+            let page = stack.visible_child().unwrap();
+            let empty = find_named(&page, &format!("{section}-empty-status"))
+                .unwrap()
+                .downcast::<adw::StatusPage>()
+                .unwrap();
+            assert!(empty.is_visible());
+            wait_for(|| empty.height() > 0);
+            assert!(
+                empty.height() >= 150,
+                "{section}: the empty state is shown whole, not squeezed ({} px)",
+                empty.height()
+            );
+            let button = find_button(&page, label).unwrap();
             assert_eq!(
                 button.parent().unwrap().first_child().unwrap(),
                 button.clone().upcast::<gtk::Widget>(),
@@ -1714,6 +1735,23 @@ pub(crate) mod tests {
             assert_eq!(dialogs.len(), 1);
             assert!(dialogs[0].is_modal());
             if section == "rules" {
+                let action = find_named(dialogs[0].upcast_ref(), "rule-action")
+                    .unwrap()
+                    .downcast::<gtk::DropDown>()
+                    .unwrap();
+                action.set_selected(0);
+                let missing = find_named(dialogs[0].upcast_ref(), "lane-missing-note").unwrap();
+                let connection = find_named(dialogs[0].upcast_ref(), "rule-connection").unwrap();
+                assert!(missing.is_visible());
+                assert!(!connection.is_visible());
+                action.set_selected(1);
+                assert!(
+                    !missing.parent().unwrap().is_visible(),
+                    "Direct hides the connection box"
+                );
+                action.set_selected(0);
+                assert!(missing.is_visible());
+                assert!(!connection.is_visible());
                 let target = find_named(dialogs[0].upcast_ref(), "rule-target")
                     .unwrap()
                     .downcast::<gtk::Entry>()
@@ -1726,6 +1764,12 @@ pub(crate) mod tests {
                 let feedback = find_named(dialogs[0].upcast_ref(), "form-feedback").unwrap();
                 wait_for(|| feedback.is_visible());
                 drain();
+                let note = find_named(dialogs[0].upcast_ref(), "lane-missing-note").unwrap();
+                let fields = note.ancestor(gtk::ScrolledWindow::static_type()).unwrap();
+                assert!(
+                    fully_inside(&note, &fields),
+                    "the form grows for its error instead of clipping its fields"
+                );
                 assert!(
                     fully_inside(&feedback, &dialogs[0]),
                     "the form error stays visible next to Save"
@@ -2398,6 +2442,30 @@ pub(crate) mod tests {
         }
     }
 
+    fn assert_confirmation_style(
+        dialog: &gtk::Window,
+        texts: Texts,
+        label: &str,
+        heading: &str,
+        destructive: bool,
+    ) {
+        let button = find_button(dialog.upcast_ref(), label).unwrap();
+        assert_eq!(button.has_css_class("destructive-action"), destructive);
+        assert_eq!(button.has_css_class("suggested-action"), !destructive);
+        let title = find_named(dialog.upcast_ref(), "confirm-heading")
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(title.text(), heading);
+        assert!(title.has_css_class("heading"));
+        assert_eq!(dialog.title().as_deref(), Some(heading));
+        let cancel = find_button(dialog.upcast_ref(), texts.cancel).unwrap();
+        assert_eq!(
+            dialog.default_widget().unwrap(),
+            cancel.upcast::<gtk::Widget>()
+        );
+    }
+
     fn visible_dialog(window: &adw::ApplicationWindow) -> Option<gtk::Window> {
         gtk::Window::list_toplevels()
             .into_iter()
@@ -2868,11 +2936,31 @@ pub(crate) mod tests {
             .unwrap()
             .downcast::<gtk::Expander>()
             .unwrap();
+        assert!(!expand.is_expanded());
+        assert_eq!(expand.label().as_deref(), Some(texts.technical_details));
+        let row_body = expand.parent().unwrap();
+        let title = row_body
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        let time = title
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert_eq!(title.xalign(), 0.0);
+        assert_eq!(time.xalign(), 0.0);
+        assert_eq!(
+            time.next_sibling().unwrap(),
+            expand.clone().upcast::<gtk::Widget>()
+        );
         expand.set_expanded(true);
         let detail = find_named(&page, "event-detail-text-0")
             .unwrap()
             .downcast::<gtk::Label>()
             .unwrap();
+        assert!(detail.is_ancestor(&expand));
         assert!(detail.is_selectable());
         assert_eq!(
             detail.text(),
@@ -3392,6 +3480,21 @@ pub(crate) mod tests {
         // Keep this poll outstanding so screenshot delays cannot introduce extra reads.
         let detail = transient(&window);
         assert_eq!(detail.widget_name(), "lane-detail");
+        let header = find_named(detail.upcast_ref(), "lane-detail-header")
+            .unwrap()
+            .downcast::<adw::HeaderBar>()
+            .unwrap();
+        let title = header
+            .title_widget()
+            .unwrap()
+            .downcast::<adw::WindowTitle>()
+            .unwrap();
+        assert_eq!(title.title(), "VINN");
+        assert!(header.shows_end_title_buttons());
+        assert!(find_button(header.upcast_ref(), texts.ux.edit).is_some());
+        assert!(find_button(detail.upcast_ref(), &format!("‹ {}", texts.ux.connections)).is_none());
+        let legend = find_named(detail.upcast_ref(), "lane-chart-legend").unwrap();
+        assert!(legend.is_visible());
         assert!(has_label(
             detail.upcast_ref(),
             if tr {
@@ -3433,6 +3536,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .emit_clicked();
             drain();
+            assert_eq!(legend.is_visible(), label == texts.usage.period);
         }
         find_button(detail.upcast_ref(), texts.usage.period)
             .unwrap()
@@ -3750,6 +3854,13 @@ pub(crate) mod tests {
             dialog.title().as_deref(),
             Some(texts.primary.scope_change_heading)
         );
+        assert_confirmation_style(
+            &dialog,
+            texts,
+            texts.confirm,
+            texts.primary.scope_change_heading,
+            false,
+        );
         screenshot(&dialog, &format!("scope-confirmation-{tag}.png"));
         escape(&dialog);
         drain();
@@ -3791,6 +3902,13 @@ pub(crate) mod tests {
         assert_eq!(
             dialog.title().as_deref(),
             Some(texts.primary.impact_heading)
+        );
+        assert_confirmation_style(
+            &dialog,
+            texts,
+            texts.enable_routing,
+            texts.primary.impact_heading,
+            false,
         );
         screenshot(&dialog, &format!("impact-confirmation-{tag}.png"));
         ui.route_from_tray(crate::ui::tray::TrayRoutingAction::Enable);

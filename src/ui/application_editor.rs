@@ -16,6 +16,10 @@ pub fn with_application_lane(rule: &Rule, lane: LaneId) -> Rule {
     candidate
 }
 
+fn lane_missing(lane_count: usize) -> bool {
+    lane_count == 0
+}
+
 pub fn validate_application_choice(
     profile: &Profile,
     editing: Option<&RuleId>,
@@ -124,7 +128,19 @@ fn open_application_editor_with_loader(
     form.field(texts.ux.program, &search);
     form.fields.append(&scroll);
     form.fields.append(&selection_label);
-    form.field(texts.ux.connection, &connection);
+    if lane_missing(lanes.len()) {
+        connection.set_visible(false);
+        let missing = gtk::Label::builder()
+            .label(texts.ux.lane_missing_note)
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        missing.set_widget_name("lane-missing-note");
+        missing.add_css_class("dim-label");
+        form.fields.append(&missing);
+    } else {
+        form.field(texts.ux.connection, &connection);
+    }
     form.fields.append(
         &gtk::Label::builder()
             .label(texts.ux.scope_warning)
@@ -323,6 +339,12 @@ fn open_application_editor_with_loader(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[test]
+    fn missing_lane_note_replaces_an_empty_application_connection() {
+        assert!(lane_missing(0));
+        assert!(!lane_missing(1));
+        assert!(!lane_missing(2));
+    }
 
     pub fn assert_picker_behavior(parent: &adw::ApplicationWindow, texts: Texts) {
         fn find(widget: &gtk::Widget, name: &str) -> gtk::Widget {
@@ -533,6 +555,15 @@ pub(crate) mod tests {
         };
         assert!(validate_application_choice(
             &p,
+            None,
+            &selector,
+            &"vpn".into(),
+            &catalog
+        ));
+        let mut without_lanes = p.clone();
+        without_lanes.lanes.clear();
+        assert!(!validate_application_choice(
+            &without_lanes,
             None,
             &selector,
             &"vpn".into(),

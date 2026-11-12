@@ -16,6 +16,13 @@ pub struct UxTexts {
     pub connections: &'static str,
     pub add_connection: &'static str,
     pub search: &'static str,
+    pub no_rules_title: &'static str,
+    pub no_apps_title: &'static str,
+    pub no_connections_title: &'static str,
+    pub no_matches_title: &'static str,
+    pub no_events_title: &'static str,
+    pub lane_missing_note: &'static str,
+    pub chart_legend: &'static str,
     pub no_rules: &'static str,
     pub no_apps: &'static str,
     pub no_connections: &'static str,
@@ -69,6 +76,14 @@ pub struct UxTexts {
 }
 
 const UX_TR: UxTexts = UxTexts {
+    no_rules_title: "Henüz kural yok",
+    no_apps_title: "Henüz uygulama yok",
+    no_connections_title: "Henüz bağlantı yok",
+    no_matches_title: "Eşleşen sonuç yok",
+    no_events_title: "Henüz olay yok",
+    lane_missing_note: "Önce Bağlantılar sekmesinden bir bağlantı ekleyin.",
+    chart_legend: "Kesik çizgi: dönem sonuna kadar günlük pay (kalan kota ÷ kalan gün)",
+
     events: "Olaylar", attention: "Dikkat gerektirenler",
     status: "Durum",
     quota_attention: "{lane}: kotanın %{percent}{suffix} kullanıldı",
@@ -100,6 +115,14 @@ const UX_TR: UxTexts = UxTexts {
 };
 
 const UX_EN: UxTexts = UxTexts {
+    no_rules_title: "No rules yet",
+    no_apps_title: "No applications yet",
+    no_connections_title: "No connections yet",
+    no_matches_title: "No matches",
+    no_events_title: "No events yet",
+    lane_missing_note: "Add a connection on the Connections tab first.",
+    chart_legend: "Dashed line: daily share until reset (remaining quota ÷ days left)",
+
     events: "Events", attention: "Needs attention",
     status: "Status",
     quota_attention: "{lane}: {percent}% of quota used",

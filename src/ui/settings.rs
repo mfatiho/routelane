@@ -7,7 +7,6 @@ use routelane::domain::{
     RuleAction,
 };
 
-use crate::ui::confirm::confirm_destructive_action_with_label;
 use crate::ui::i18n::Texts;
 use routelane::config::Language;
 
@@ -92,12 +91,13 @@ fn confirm_language_restart(
     texts: Texts,
     on_confirm: Rc<dyn Fn()>,
 ) {
-    confirm_destructive_action_with_label(
+    crate::ui::confirm::confirm_action(
         parent,
         texts,
         texts.language_restart_title,
         texts.language_restart_body,
         texts.confirm,
+        crate::ui::confirm::RESTART_LANGUAGE_TONE,
         on_confirm,
         Rc::new(|| {}),
     );

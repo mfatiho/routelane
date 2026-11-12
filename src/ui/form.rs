@@ -58,9 +58,17 @@ impl Form {
             .vexpand(true)
             .child(&body)
             .build();
+        // The error line has a slot of one text line from the start, so an
+        // error appearing does not shrink the fields: a mapped window does not
+        // reliably grow to a larger minimum height.
+        let probe = gtk::Label::new(Some("Ag"));
+        probe.add_css_class("error");
+        let feedback_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        feedback_slot.set_size_request(-1, probe.measure(gtk::Orientation::Vertical, -1).1);
+        feedback_slot.append(&feedback);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.append(&scroll);
-        content.append(&feedback);
+        content.append(&feedback_slot);
         content.append(&buttons);
         dialog.set_content(Some(&content));
         dialog.set_default_widget(Some(&submit));

@@ -97,6 +97,30 @@ pub fn daily_limit(quota: &QuotaStatus, today: LocalDate) -> f64 {
     quota.settings.limit_bytes.saturating_sub(quota.used_bytes) as f64 / f64::from(days.max(1))
 }
 
+fn theme_color(widget: &gtk::DrawingArea, name: &str, fallback: (f32, f32, f32)) -> gtk::gdk::RGBA {
+    widget
+        .style_context()
+        .lookup_color(name)
+        .unwrap_or_else(|| gtk::gdk::RGBA::new(fallback.0, fallback.1, fallback.2, 1.0))
+}
+
+fn set_color(cr: &gtk::cairo::Context, color: gtk::gdk::RGBA, alpha: f64) {
+    cr.set_source_rgba(
+        f64::from(color.red()),
+        f64::from(color.green()),
+        f64::from(color.blue()),
+        f64::from(color.alpha()) * alpha,
+    );
+}
+
+fn chart_limit(lane: &LaneUsage, mode: ChartMode) -> Option<f64> {
+    lane.quota
+        .as_ref()
+        .filter(|quota| mode == ChartMode::Period && quota.settings.enabled)
+        .zip(lane.daily.last())
+        .map(|(quota, (today, _))| daily_limit(quota, *today))
+}
+
 pub struct QuotaBar {
     pub area: gtk::DrawingArea,
 }
@@ -114,14 +138,23 @@ impl QuotaBar {
             .quota_badge
             .replace("{percent}", &(fraction * 100.0).round().to_string());
         area.update_property(&[gtk::accessible::Property::Label(&label)]);
-        area.set_draw_func(move |_, cr: &gtk::cairo::Context, width, height| {
-            cr.set_source_rgb(0.78, 0.80, 0.82);
+        area.set_draw_func(move |widget, cr: &gtk::cairo::Context, width, height| {
+            let foreground = widget.style_context().color();
+            set_color(cr, foreground, 0.15);
             cr.rectangle(0.0, 0.0, width as f64, height as f64);
             let _ = cr.fill();
             if fraction >= 1.0 {
-                cr.set_source_rgb(0.88, 0.18, 0.18);
+                set_color(
+                    cr,
+                    theme_color(widget, "error_color", (0.88, 0.18, 0.18)),
+                    1.0,
+                );
             } else {
-                cr.set_source_rgb(0.20, 0.50, 0.85);
+                set_color(
+                    cr,
+                    theme_color(widget, "accent_bg_color", (0.20, 0.50, 0.85)),
+                    1.0,
+                );
             }
             cr.rectangle(
                 0.0,
@@ -130,7 +163,7 @@ impl QuotaBar {
                 height as f64,
             );
             let _ = cr.fill();
-            cr.set_source_rgb(0.20, 0.20, 0.20);
+            set_color(cr, foreground, 0.8);
             cr.set_line_width(2.0);
             cr.move_to(width as f64 * warn, 0.0);
             cr.line_to(width as f64 * warn, height as f64);
@@ -148,6 +181,7 @@ pub enum ChartMode {
 pub struct UsageChart {
     pub area: gtk::DrawingArea,
     pub summary: gtk::Label,
+    pub legend: gtk::Label,
     data: Rc<RefCell<Option<LaneUsage>>>,
     mode: Rc<Cell<ChartMode>>,
     language: Language,
@@ -160,7 +194,16 @@ impl UsageChart {
         area.set_hexpand(true);
         let data = Rc::new(RefCell::new(None::<LaneUsage>));
         let mode = Rc::new(Cell::new(ChartMode::Period));
+        let legend = gtk::Label::builder()
+            .label(language.texts().ux.chart_legend)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .visible(false)
+            .build();
+        legend.add_css_class("dim-label");
         let chart = Self {
+            legend,
             summary: gtk::Label::builder()
                 .xalign(0.0)
                 .wrap(true)
@@ -175,7 +218,7 @@ impl UsageChart {
         let mode = chart.mode.clone();
         chart
             .area
-            .set_draw_func(move |_, cr: &gtk::cairo::Context, width, height| {
+            .set_draw_func(move |widget, cr: &gtk::cairo::Context, width, height| {
                 let data = data.borrow();
                 let Some(lane) = data.as_ref() else {
                     return;
@@ -183,7 +226,8 @@ impl UsageChart {
                 let width = (width - 24).max(1) as f64;
                 let height = (height - 32).max(1) as f64;
                 cr.translate(12.0, 8.0);
-                cr.set_source_rgb(0.5, 0.5, 0.5);
+                let foreground = widget.style_context().color();
+                set_color(cr, foreground, 0.25);
                 cr.move_to(0.0, height);
                 cr.line_to(width, height);
                 let _ = cr.stroke();
@@ -197,9 +241,17 @@ impl UsageChart {
                         .max(1) as f64;
                     for download in [true, false] {
                         if download {
-                            cr.set_source_rgb(0.2, 0.5, 0.85);
+                            set_color(
+                                cr,
+                                theme_color(widget, "accent_bg_color", (0.2, 0.5, 0.85)),
+                                1.0,
+                            );
                         } else {
-                            cr.set_source_rgb(0.2, 0.7, 0.4);
+                            set_color(
+                                cr,
+                                theme_color(widget, "success_color", (0.2, 0.7, 0.4)),
+                                1.0,
+                            );
                         }
                         cr.set_line_width(2.0);
                         for (i, value) in lane.recent_rates.iter().enumerate() {
@@ -218,6 +270,7 @@ impl UsageChart {
                         }
                         let _ = cr.stroke();
                     }
+                    set_color(cr, foreground, 0.8);
                     if let Some(rate) = &lane.rate {
                         cr.move_to(0.0, height + 18.0);
                         let _ = cr.show_text(&format!(
@@ -233,13 +286,7 @@ impl UsageChart {
                 } else {
                     &lane.daily[..]
                 };
-                let today = lane.daily.last().map(|(date, _)| *date);
-                let limit = lane
-                    .quota
-                    .as_ref()
-                    .filter(|_| mode.get() == ChartMode::Period)
-                    .zip(today)
-                    .map(|(quota, today)| daily_limit(quota, today));
+                let limit = chart_limit(lane, mode.get());
                 let max = daily
                     .iter()
                     .map(|(_, v)| v.rx.saturating_add(v.tx) as f64)
@@ -248,19 +295,31 @@ impl UsageChart {
                 for (i, (date, value)) in daily.iter().enumerate() {
                     let total = value.rx.saturating_add(value.tx) as f64;
                     if limit.is_some_and(|limit| total > limit) {
-                        cr.set_source_rgb(0.9, 0.5, 0.12);
+                        set_color(
+                            cr,
+                            theme_color(widget, "warning_color", (0.9, 0.5, 0.12)),
+                            1.0,
+                        );
                     } else {
-                        cr.set_source_rgb(0.2, 0.5, 0.85);
+                        set_color(
+                            cr,
+                            theme_color(widget, "accent_bg_color", (0.2, 0.5, 0.85)),
+                            1.0,
+                        );
                     }
                     let h = total / max * height;
                     cr.rectangle(i as f64 * step, height - h, (step - 3.0).max(1.0), h);
                     let _ = cr.fill();
-                    cr.set_source_rgb(0.5, 0.5, 0.5);
+                    set_color(cr, foreground, 0.8);
                     cr.move_to(i as f64 * step, height + 18.0);
                     let _ = cr.show_text(&date.day.to_string());
                 }
                 if let Some(limit) = limit {
-                    cr.set_source_rgb(0.8, 0.25, 0.2);
+                    set_color(
+                        cr,
+                        theme_color(widget, "error_color", (0.8, 0.25, 0.2)),
+                        1.0,
+                    );
                     cr.set_dash(&[5.0, 4.0], 0.0);
                     let y = height - limit / max * height;
                     cr.move_to(0.0, y);
@@ -284,6 +343,11 @@ impl UsageChart {
     fn update_label(&self) {
         let texts = self.language.texts().usage;
         let data = self.data.borrow();
+        self.legend.set_visible(
+            data.as_ref()
+                .and_then(|lane| chart_limit(lane, self.mode.get()))
+                .is_some(),
+        );
         let peak = data.as_ref().and_then(|lane| {
             let values = if self.mode.get() == ChartMode::LastSevenDays {
                 &lane.daily[lane.daily.len().saturating_sub(7)..]
@@ -370,6 +434,29 @@ mod tests {
         };
         let today = LocalDate::parse("2026-11-09").unwrap();
         assert!((daily_limit(&q, today) / 1e9 - 0.345).abs() < 0.001);
+        let mut lane = LaneUsage {
+            lane_id: "vinn".into(),
+            interface: "usb0".into(),
+            available: true,
+            today: Default::default(),
+            quota: Some(q.clone()),
+            daily: vec![(today, Default::default())],
+            rate: None,
+            recent_rates: vec![],
+        };
+        assert_eq!(
+            chart_limit(&lane, ChartMode::Period),
+            Some(daily_limit(&q, today))
+        );
+        assert_eq!(chart_limit(&lane, ChartMode::LastSevenDays), None);
+        assert_eq!(chart_limit(&lane, ChartMode::LiveRate), None);
+        lane.quota.as_mut().unwrap().settings.enabled = false;
+        assert_eq!(chart_limit(&lane, ChartMode::Period), None);
+        lane.quota.as_mut().unwrap().settings.enabled = true;
+        lane.daily.clear();
+        assert_eq!(chart_limit(&lane, ChartMode::Period), None);
+        lane.quota = None;
+        assert_eq!(chart_limit(&lane, ChartMode::Period), None);
         let full = QuotaStatus {
             used_bytes: 21_000_000_000,
             ..q

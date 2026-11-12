@@ -5,6 +5,27 @@ use libadwaita::{self as adw, prelude::*};
 
 use crate::ui::i18n::Texts;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmTone {
+    Suggested,
+    Destructive,
+}
+
+impl ConfirmTone {
+    fn css_class(self) -> &'static str {
+        match self {
+            Self::Suggested => "suggested-action",
+            Self::Destructive => "destructive-action",
+        }
+    }
+}
+
+// Fixed choices shared by the callers and the rootless regression test.
+pub const ENABLE_ROUTING_TONE: ConfirmTone = ConfirmTone::Suggested;
+pub const ADOPT_APPLICATION_TONE: ConfirmTone = ConfirmTone::Suggested;
+pub const CHANGE_SCOPE_TONE: ConfirmTone = ConfirmTone::Suggested;
+pub const RESTART_LANGUAGE_TONE: ConfirmTone = ConfirmTone::Suggested;
+
 pub fn confirm_destructive_action(
     parent: &impl IsA<gtk::Window>,
     texts: Texts,
@@ -32,6 +53,29 @@ pub fn confirm_destructive_action_with_label(
     on_confirm: Rc<dyn Fn()>,
     on_cancel: Rc<dyn Fn()>,
 ) {
+    confirm_action(
+        parent,
+        texts,
+        heading,
+        body,
+        confirm_label,
+        ConfirmTone::Destructive,
+        on_confirm,
+        on_cancel,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_action(
+    parent: &impl IsA<gtk::Window>,
+    texts: Texts,
+    heading: &str,
+    body: &str,
+    confirm_label: &str,
+    tone: ConfirmTone,
+    on_confirm: Rc<dyn Fn()>,
+    on_cancel: Rc<dyn Fn()>,
+) {
     let dialog = adw::Window::builder()
         .title(heading)
         .transient_for(parent)
@@ -47,6 +91,13 @@ pub fn confirm_destructive_action_with_label(
         .margin_start(24)
         .margin_end(24)
         .build();
+    let heading_label = gtk::Label::builder()
+        .label(heading)
+        .wrap(true)
+        .xalign(0.0)
+        .build();
+    heading_label.set_widget_name("confirm-heading");
+    heading_label.add_css_class("heading");
     let body_label = gtk::Label::builder()
         .label(body)
         .wrap(true)
@@ -60,10 +111,11 @@ pub fn confirm_destructive_action_with_label(
         .build();
     let cancel = gtk::Button::with_label(texts.cancel);
     let delete = gtk::Button::with_label(confirm_label);
-    delete.add_css_class("destructive-action");
+    delete.add_css_class(tone.css_class());
     button_row.append(&cancel);
     button_row.append(&delete);
 
+    content.append(&heading_label);
     content.append(&body_label);
     content.append(&button_row);
     dialog.set_content(Some(&content));
@@ -120,4 +172,25 @@ pub fn confirm_destructive_action_with_label(
 
     dialog.present();
     cancel.grab_focus();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_callers_use_the_approved_tones() {
+        for (action, tone) in [
+            ("enable routing", ENABLE_ROUTING_TONE),
+            ("adopt application", ADOPT_APPLICATION_TONE),
+            ("change primary or scope", CHANGE_SCOPE_TONE),
+            ("restart language", RESTART_LANGUAGE_TONE),
+        ] {
+            assert_eq!(tone, ConfirmTone::Suggested, "{action}");
+            assert_eq!(tone.css_class(), "suggested-action");
+        }
+        // Delete, clear-events, orphan recovery and system-primary changes use
+        // the destructive wrappers, whose tone remains fixed.
+        assert_eq!(ConfirmTone::Destructive.css_class(), "destructive-action");
+    }
 }

@@ -1,5 +1,5 @@
 use crate::ui::{
-    confirm::{confirm_destructive_action, confirm_destructive_action_with_label},
+    confirm::confirm_destructive_action,
     controller::UiController,
     form::Form,
     i18n::Texts,
@@ -937,12 +937,13 @@ fn confirm_primary_change(
             render_primary(&controls);
         })
     };
-    confirm_destructive_action_with_label(
+    crate::ui::confirm::confirm_action(
         &window,
         texts,
         heading,
         body,
         texts.confirm,
+        crate::ui::confirm::CHANGE_SCOPE_TONE,
         confirm,
         cancel,
     );

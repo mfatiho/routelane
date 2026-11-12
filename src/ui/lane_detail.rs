@@ -42,23 +42,12 @@ pub fn open(
         .margin_start(16)
         .margin_end(16)
         .build();
-    let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let back = gtk::Button::with_label(&format!("‹ {}", texts.ux.connections));
-    let title = gtk::Label::new(Some(&lane.name));
-    title.set_hexpand(true);
-    title.add_css_class("title-2");
+    let header = adw::HeaderBar::new();
+    header.set_widget_name("lane-detail-header");
+    header.set_title_widget(Some(&adw::WindowTitle::new(&lane.name, "")));
     let edit = gtk::Button::with_label(texts.ux.edit);
     edit.connect_clicked(move |_| on_edit());
-    let weak = window.downgrade();
-    back.connect_clicked(move |_| {
-        if let Some(window) = weak.upgrade() {
-            window.close();
-        }
-    });
-    header.append(&back);
-    header.append(&title);
-    header.append(&edit);
-    body.append(&header);
+    header.pack_end(&edit);
     let quota_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     body.append(&quota_box);
     let totals = gtk::Box::new(gtk::Orientation::Horizontal, 24);
@@ -104,6 +93,8 @@ pub fn open(
     }
     body.append(&modes);
     body.append(&chart.area);
+    chart.legend.set_widget_name("lane-chart-legend");
+    body.append(&chart.legend);
     chart.summary.set_widget_name("lane-chart-summary");
     body.append(&chart.summary);
     let note = gtk::Label::builder()
@@ -117,7 +108,11 @@ pub fn open(
         .hscrollbar_policy(gtk::PolicyType::Never)
         .child(&body)
         .build();
-    window.set_content(Some(&scroll));
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.append(&header);
+    scroll.set_vexpand(true);
+    content.append(&scroll);
+    window.set_content(Some(&content));
     let lane_id = lane.id.clone();
     let rendered = std::cell::RefCell::new(None);
     let weak = window.downgrade();
