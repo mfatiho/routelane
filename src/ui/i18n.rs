@@ -2,6 +2,14 @@ use routelane::config::Language;
 
 #[derive(Debug, Clone, Copy)]
 pub struct UxTexts {
+    pub main_menu: &'static str,
+    pub preferences: &'static str,
+    pub keyboard_shortcuts: &'static str,
+    pub about_routelane: &'static str,
+    pub about_comment: &'static str,
+    pub shortcut_general: &'static str,
+    pub shortcut_add: &'static str,
+    pub shortcut_cancel: &'static str,
     pub review_definitions: &'static str,
     pub fallback_in_use: &'static str,
     pub events: &'static str,
@@ -76,6 +84,14 @@ pub struct UxTexts {
 }
 
 const UX_TR: UxTexts = UxTexts {
+    main_menu: "Ana menü",
+    preferences: "Tercihler",
+    keyboard_shortcuts: "Klavye kısayolları",
+    about_routelane: "RouteLane hakkında",
+    about_comment: "Uygulama ve alan adı başına trafiği seçtiğiniz bağlantıdan yönlendirir.",
+    shortcut_general: "Genel",
+    shortcut_add: "Ekle",
+    shortcut_cancel: "Pencereyi kapat / iptal et",
     no_rules_title: "Henüz kural yok",
     no_apps_title: "Henüz uygulama yok",
     no_connections_title: "Henüz bağlantı yok",
@@ -115,6 +131,14 @@ const UX_TR: UxTexts = UxTexts {
 };
 
 const UX_EN: UxTexts = UxTexts {
+    main_menu: "Main menu",
+    preferences: "Preferences",
+    keyboard_shortcuts: "Keyboard Shortcuts",
+    about_routelane: "About RouteLane",
+    about_comment: "Routes traffic per application and domain through the connection you choose.",
+    shortcut_general: "General",
+    shortcut_add: "Add",
+    shortcut_cancel: "Close a dialog / cancel",
     no_rules_title: "No rules yet",
     no_apps_title: "No applications yet",
     no_connections_title: "No connections yet",

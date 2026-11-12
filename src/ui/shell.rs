@@ -1,6 +1,6 @@
 use crate::ui::i18n::Texts;
 use gtk4::{self as gtk, prelude::*};
-use libadwaita::{self as adw, prelude::*};
+use libadwaita as adw;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -85,10 +85,16 @@ fn navigation_bar(stack: &gtk::Stack, texts: Texts, labels: bool) -> gtk::Box {
     nav
 }
 
+fn status_detail<'a>(title: &str, detail: &'a str) -> Option<&'a str> {
+    (title != detail).then_some(detail)
+}
+
 #[derive(Clone)]
 pub struct Shell {
     pub root: gtk::Box,
-    pub status_row: adw::ActionRow,
+    pub status: adw::WindowTitle,
+    detail_revealer: gtk::Revealer,
+    detail: gtk::Label,
     pub primary: gtk::Button,
     pub stack: gtk::Stack,
 }
@@ -100,33 +106,23 @@ impl Shell {
         root.set_margin_bottom(12);
         root.set_margin_start(12);
         root.set_margin_end(12);
-        let status_row = adw::ActionRow::builder().title(texts.ux.checking).build();
-        status_row.set_title_lines(2);
-        status_row.set_subtitle_lines(0);
+        let status = adw::WindowTitle::new("RouteLane", texts.ux.checking);
         let primary = gtk::Button::with_label(texts.ux.refresh);
         primary.set_widget_name("routing-primary");
-        crate::ui::form::wrap_button(&primary);
-        if let Some(label) = primary
-            .child()
-            .and_then(|child| child.downcast::<gtk::Label>().ok())
-        {
-            // Keep action words intact when ActionRow allocates its suffix.
-            label.set_wrap_mode(gtk::pango::WrapMode::Word);
-        }
-        primary.add_css_class("suggested-action");
         primary.set_valign(gtk::Align::Center);
-        let status_layout = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        primary.set_halign(gtk::Align::End);
-        let status_list = gtk::ListBox::new();
-        status_list.set_selection_mode(gtk::SelectionMode::None);
-        status_list.add_css_class("boxed-list");
-        status_row.set_activatable(false);
-        status_row.set_selectable(false);
-        status_row.set_focusable(false);
-        status_list.append(&status_row);
-        status_row.add_suffix(&primary);
-        status_layout.append(&status_list);
-        root.append(&status_layout);
+        let detail = gtk::Label::new(None);
+        detail.set_widget_name("status-detail");
+        detail.add_css_class("dim-label");
+        detail.set_wrap(true);
+        detail.set_xalign(0.0);
+        // No animation: the detail (e.g. an authorization hint) must be
+        // readable the moment it applies.
+        let detail_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::None)
+            .child(&detail)
+            .build();
+        detail_revealer.set_widget_name("status-detail-revealer");
+        root.append(&detail_revealer);
         let stack = gtk::Stack::builder()
             .vexpand(true)
             .hexpand(true)
@@ -149,10 +145,19 @@ impl Shell {
         root.append(&stack);
         Self {
             root,
-            status_row,
+            status,
+            detail_revealer,
+            detail,
             primary,
             stack,
         }
+    }
+
+    pub fn set_status(&self, title: &str, detail: &str) {
+        self.status.set_subtitle(title);
+        let detail = status_detail(title, detail);
+        self.detail.set_label(detail.unwrap_or_default());
+        self.detail_revealer.set_reveal_child(detail.is_some());
     }
 
     /// A page that scrolls its own content (fixed header above a list).
@@ -188,6 +193,19 @@ pub(crate) mod tests {
     use super::*;
     use crate::ui::i18n::LanguageTexts;
     use routelane::config::Language;
+
+    #[test]
+    fn status_detail_is_shown_only_when_it_differs_from_the_title() {
+        assert_eq!(status_detail("Inactive", "Inactive"), None);
+        assert_eq!(
+            status_detail("Applying", "Authorization may be requested"),
+            Some("Authorization may be requested")
+        );
+        assert_eq!(
+            status_detail("Inactive", "Saved while inactive"),
+            Some("Saved while inactive")
+        );
+    }
 
     pub fn assert_five_sections() {
         let shell = Shell::new(Language::Tr.texts());

@@ -38,6 +38,57 @@ use crate::ui::settings::build_general_settings_dialog;
 use crate::ui::shell::{Section, Shell};
 use crate::ui::tray::{spawn_tray, TrayCommand, TrayPresentation, APP_ICON_NAME};
 
+fn build_shortcuts_window(texts: Texts) -> gtk::ShortcutsWindow {
+    // Builder supplies the special GtkBuildable child relationships used by
+    // ShortcutsWindow and ShortcutsSection in GTK 4.4.
+    let shortcuts = [
+        ("&lt;Primary&gt;f", texts.ux.search),
+        ("&lt;Primary&gt;n", texts.ux.shortcut_add),
+        ("Escape", texts.ux.shortcut_cancel),
+        ("F10", texts.ux.main_menu),
+        ("&lt;Primary&gt;comma", texts.ux.preferences),
+        ("&lt;Primary&gt;question", texts.ux.keyboard_shortcuts),
+    ]
+    .into_iter()
+    .map(|(accelerator, title)| {
+        format!(
+            r#"<child><object class="GtkShortcutsShortcut">
+                <property name="accelerator">{accelerator}</property>
+                <property name="title">{}</property>
+            </object></child>"#,
+            glib::markup_escape_text(title),
+        )
+    })
+    .collect::<String>();
+    let xml = format!(
+        r#"<interface>
+            <object class="GtkShortcutsWindow" id="shortcuts">
+                <property name="title">{}</property>
+                <property name="modal">true</property>
+                <child><object class="GtkShortcutsSection">
+                    <property name="name">keyboard-shortcuts-section</property>
+                    <property name="section-name">general</property>
+                    <property name="title">{}</property>
+                    <child><object class="GtkShortcutsGroup">
+                        <property name="title">{}</property>
+                        {shortcuts}
+                    </object></child>
+                </object></child>
+            </object>
+        </interface>"#,
+        glib::markup_escape_text(texts.ux.keyboard_shortcuts),
+        glib::markup_escape_text(texts.ux.shortcut_general),
+        glib::markup_escape_text(texts.ux.shortcut_general),
+    );
+    gtk::Builder::from_string(&xml)
+        .object("shortcuts")
+        .expect("the shortcuts window is defined in the builder XML")
+}
+
+fn primary_action_is_suggested(action: PrimaryAction) -> bool {
+    matches!(action, PrimaryAction::EnableRouting)
+}
+
 fn empty_default_profile() -> Profile {
     Profile {
         routing: Default::default(),
@@ -134,7 +185,7 @@ struct WindowUi {
     /// Last verified effective exit, to announce each transition once.
     last_effective: RefCell<Option<routelane::backend::FamilyPair<routelane::backend::FamilyExit>>>,
     recovery_dialog_open: Cell<bool>,
-    preferences: gtk::Button,
+    preferences: gtk::gio::SimpleAction,
     tray_updates: mpsc::Sender<TrayPresentation>,
     last_tray: RefCell<Option<TrayPresentation>>,
 }
@@ -766,10 +817,6 @@ impl WindowUi {
         let session = self.controller.session();
         let state = dashboard_state(&profile, &session);
         let (title, detail) = status_copy(&session, self.texts);
-        self.shell.status_row.set_title(title);
-        self.shell
-            .status_row
-            .set_subtitle(if title == detail { "" } else { detail });
         let mut tray = TrayPresentation::from_session(&profile, &session, self.texts.language);
         let system_warning = self.connections.system_primary.attention();
         if let Some(message) = &system_warning {
@@ -780,9 +827,19 @@ impl WindowUi {
         let system_busy = self.connections.system_primary.is_busy();
         if system_busy {
             tray.block_for_system_change();
-            self.shell
-                .status_row
-                .set_subtitle(self.texts.system_primary.busy);
+        }
+        self.shell.set_status(
+            title,
+            if system_busy {
+                self.texts.system_primary.busy
+            } else {
+                detail
+            },
+        );
+        if primary_action_is_suggested(state.primary_action) {
+            self.shell.primary.add_css_class("suggested-action");
+        } else {
+            self.shell.primary.remove_css_class("suggested-action");
         }
         if self.last_tray.borrow().as_ref() != Some(&tray) {
             let _ = self.tray_updates.send(tray.clone());
@@ -814,7 +871,7 @@ impl WindowUi {
             && !session.is_busy()
             && !system_busy;
         self.preferences
-            .set_sensitive(session.config_writable() && !session.is_busy() && !system_busy);
+            .set_enabled(session.config_writable() && !session.is_busy() && !system_busy);
         self.rules.add.set_sensitive(editable);
         self.rules.group.set_sensitive(editable);
         self.applications.add.set_sensitive(editable);
@@ -1040,15 +1097,50 @@ fn build_window_with_repository(
         .build();
     gtk::Window::set_default_icon_name(APP_ICON_NAME);
     let header = adw::HeaderBar::new();
-    header.set_title_widget(Some(&adw::WindowTitle::new("RouteLane", "")));
-    let preferences = gtk::Button::builder()
-        .icon_name("preferences-system-symbolic")
-        .tooltip_text(texts.settings_title)
-        .build();
-    preferences.set_widget_name("preferences");
-    preferences.update_property(&[gtk::accessible::Property::Label(texts.settings_title)]);
-    header.pack_end(&preferences);
     let shell = Shell::new(texts);
+    header.set_title_widget(Some(&shell.status));
+    header.pack_start(&shell.primary);
+    let menu = gtk::gio::Menu::new();
+    menu.append(Some(texts.ux.preferences), Some("win.preferences"));
+    menu.append(
+        Some(texts.ux.keyboard_shortcuts),
+        Some("win.show-help-overlay"),
+    );
+    menu.append(Some(texts.ux.about_routelane), Some("win.about"));
+    let main_menu = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text(texts.ux.main_menu)
+        .menu_model(&menu)
+        .build();
+    main_menu.set_widget_name("main-menu");
+    main_menu.set_primary(true);
+    main_menu.update_property(&[gtk::accessible::Property::Label(texts.ux.main_menu)]);
+    header.pack_end(&main_menu);
+    let preferences = gtk::gio::SimpleAction::new("preferences", None);
+    window.add_action(&preferences);
+    app.set_accels_for_action("win.preferences", &["<Primary>comma"]);
+    window.set_help_overlay(Some(&build_shortcuts_window(texts)));
+    app.set_accels_for_action("win.show-help-overlay", &["<Primary>question"]);
+    let about = gtk::gio::SimpleAction::new("about", None);
+    let parent = window.downgrade();
+    about.connect_activate(move |_, _| {
+        let Some(parent) = parent.upgrade() else {
+            return;
+        };
+        let dialog = gtk::AboutDialog::builder()
+            .transient_for(&parent)
+            .modal(true)
+            .title(texts.ux.about_routelane)
+            .program_name("RouteLane")
+            .version(crate::ui::settings::app_version())
+            .comments(texts.ux.about_comment)
+            .license_type(gtk::License::Gpl30)
+            .logo_icon_name(APP_ICON_NAME)
+            .website("https://github.com/routelane/routelane")
+            .build();
+        dialog.present();
+    });
+    window.add_action(&about);
     let overview = Overview::new(texts);
     let rules = ListPage::new(texts, Section::Rules);
     let applications = ListPage::new(texts, Section::Applications);
@@ -1182,7 +1274,7 @@ fn build_window_with_repository(
         });
     }
     let weak = Rc::downgrade(&ui);
-    ui.preferences.connect_clicked(move |_| {
+    ui.preferences.connect_activate(move |_, _| {
         if let Some(ui) = weak.upgrade() {
             ui.open_settings();
         }
@@ -1465,8 +1557,170 @@ pub(crate) mod tests {
     use routelane::health::HealthReport;
     use routelane::ipc::DaemonStatus;
 
+    #[test]
+    fn only_enable_routing_is_a_suggested_primary_action() {
+        assert!(primary_action_is_suggested(PrimaryAction::EnableRouting));
+        for action in [
+            PrimaryAction::DisableRouting,
+            PrimaryAction::OpenConnections,
+            PrimaryAction::OpenRuleDialog,
+            PrimaryAction::ReviewDefinitions,
+            PrimaryAction::RefreshStatus,
+        ] {
+            assert!(!primary_action_is_suggested(action), "{action:?}");
+        }
+    }
+
     thread_local! {
         pub(super) static LAST_UI: RefCell<Weak<WindowUi>> = const { RefCell::new(Weak::new()) };
+    }
+
+    fn status_detail_revealer(ui: &WindowUi) -> gtk::Revealer {
+        find_named(ui.shell.root.upcast_ref(), "status-detail-revealer")
+            .unwrap()
+            .downcast::<gtk::Revealer>()
+            .unwrap()
+    }
+
+    fn assert_header_status(ui: &WindowUi) {
+        let header = ui
+            .shell
+            .primary
+            .ancestor(adw::HeaderBar::static_type())
+            .expect("routing action is in the header bar")
+            .downcast::<adw::HeaderBar>()
+            .unwrap();
+        assert!(ui
+            .shell
+            .primary
+            .ancestor(adw::ActionRow::static_type())
+            .is_none());
+        assert!(find_named(ui.shell.root.upcast_ref(), "routing-primary").is_none());
+        assert_eq!(
+            header.title_widget().unwrap(),
+            ui.shell.status.clone().upcast::<gtk::Widget>()
+        );
+        assert_eq!(ui.shell.status.title(), "RouteLane");
+        assert_eq!(
+            ui.shell.status.subtitle(),
+            status_copy(&ui.controller.session(), ui.texts).0
+        );
+        let label = ui
+            .shell
+            .primary
+            .child()
+            .unwrap()
+            .downcast::<gtk::Label>()
+            .unwrap();
+        assert!(!label.wraps(), "header action labels do not wrap");
+    }
+
+    fn assert_main_menu_and_dialogs(window: &adw::ApplicationWindow, texts: Texts) {
+        let menu = find_named(window.upcast_ref(), "main-menu")
+            .unwrap()
+            .downcast::<gtk::MenuButton>()
+            .unwrap();
+        assert!(menu.is_primary());
+        assert_eq!(menu.icon_name().as_deref(), Some("open-menu-symbolic"));
+        assert_eq!(menu.tooltip_text().as_deref(), Some(texts.ux.main_menu));
+        let model = menu.menu_model().unwrap();
+        assert_eq!(model.n_items(), 3);
+        for (index, (label, action)) in [
+            (texts.ux.preferences, "win.preferences"),
+            (texts.ux.keyboard_shortcuts, "win.show-help-overlay"),
+            (texts.ux.about_routelane, "win.about"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                model
+                    .item_attribute_value(index as i32, "label", None)
+                    .unwrap()
+                    .get::<String>()
+                    .as_deref(),
+                Some(label)
+            );
+            assert_eq!(
+                model
+                    .item_attribute_value(index as i32, "action", None)
+                    .unwrap()
+                    .get::<String>()
+                    .as_deref(),
+                Some(action)
+            );
+        }
+        let app = window.application().unwrap();
+        for (action, accelerator) in [
+            ("win.preferences", "<Primary>comma"),
+            ("win.show-help-overlay", "<Primary>question"),
+        ] {
+            let accelerators = app.accels_for_action(action);
+            assert_eq!(accelerators.len(), 1);
+            assert_eq!(
+                gtk::accelerator_parse(&accelerators[0]),
+                gtk::accelerator_parse(accelerator)
+            );
+        }
+        gtk::prelude::WidgetExt::activate_action(window, "win.about", None).unwrap();
+        drain();
+        let about = transient(window).downcast::<gtk::AboutDialog>().unwrap();
+        assert!(about.is_modal());
+        assert_eq!(about.program_name().as_deref(), Some("RouteLane"));
+        assert_eq!(
+            about.version().as_deref(),
+            Some(crate::ui::settings::app_version())
+        );
+        assert_eq!(about.comments().as_deref(), Some(texts.ux.about_comment));
+        assert_eq!(about.license_type(), gtk::License::Gpl30);
+        assert_eq!(about.logo_icon_name().as_deref(), Some(APP_ICON_NAME));
+        assert_eq!(
+            about.website().as_deref(),
+            Some("https://github.com/routelane/routelane")
+        );
+        about.close();
+        drain();
+        gtk::prelude::WidgetExt::activate_action(window, "win.show-help-overlay", None).unwrap();
+        drain();
+        let shortcuts = transient(window)
+            .downcast::<gtk::ShortcutsWindow>()
+            .unwrap();
+        assert_eq!(
+            shortcuts.title().as_deref(),
+            Some(texts.ux.keyboard_shortcuts)
+        );
+        fn collect_shortcuts(widget: &gtk::Widget, shortcuts: &mut Vec<(String, String)>) {
+            if let Some(shortcut) = widget.downcast_ref::<gtk::ShortcutsShortcut>() {
+                shortcuts.push((
+                    shortcut.accelerator().unwrap().to_string(),
+                    shortcut.title().unwrap().to_string(),
+                ));
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                collect_shortcuts(&current, shortcuts);
+                child = current.next_sibling();
+            }
+        }
+        let mut entries = vec![];
+        collect_shortcuts(
+            &find_named(shortcuts.upcast_ref(), "keyboard-shortcuts-section").unwrap(),
+            &mut entries,
+        );
+        assert_eq!(
+            entries,
+            [
+                ("<Primary>f", texts.ux.search),
+                ("<Primary>n", texts.ux.shortcut_add),
+                ("Escape", texts.ux.shortcut_cancel),
+                ("F10", texts.ux.main_menu),
+                ("<Primary>comma", texts.ux.preferences),
+                ("<Primary>question", texts.ux.keyboard_shortcuts),
+            ]
+            .map(|(key, title)| (key.to_owned(), title.to_owned()))
+        );
+        shortcuts.close();
+        drain();
     }
 
     fn find_named(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
@@ -1687,6 +1941,12 @@ pub(crate) mod tests {
             .unwrap();
         drain();
         answer_initial_overview_reads(&requests, &events);
+        let ui = LAST_UI.with(|slot| slot.borrow().upgrade().unwrap());
+        assert_header_status(&ui);
+        assert!(!status_detail_revealer(&ui).reveals_child());
+        assert_eq!(ui.shell.status.subtitle(), texts.routing_inactive);
+        assert!(!ui.shell.primary.has_css_class("suggested-action"));
+        assert_main_menu_and_dialogs(&window, texts);
         for (section, label) in [
             ("rules", "Kural ekle"),
             ("applications", "Uygulama ekle"),
@@ -2052,11 +2312,7 @@ pub(crate) mod tests {
         escape(&transient(&window));
         assert!(requests.try_recv().is_err());
 
-        find_named(window.upcast_ref(), "preferences")
-            .unwrap()
-            .downcast::<gtk::Button>()
-            .unwrap()
-            .emit_clicked();
+        gtk::prelude::WidgetExt::activate_action(&window, "win.preferences", None).unwrap();
         drain();
         let preferences = transient(&window);
         screenshot(&preferences, "preferences.png");
@@ -2085,11 +2341,7 @@ pub(crate) mod tests {
         // The title-bar close button (close-request) must close Preferences
         // every time, also after it was opened again.
         for attempt in 1..=2 {
-            find_named(window.upcast_ref(), "preferences")
-                .unwrap()
-                .downcast::<gtk::Button>()
-                .unwrap()
-                .emit_clicked();
+            gtk::prelude::WidgetExt::activate_action(&window, "win.preferences", None).unwrap();
             drain();
             let reopened = transient(&window);
             assert!(reopened.is_visible(), "preferences open, attempt {attempt}");
@@ -2166,8 +2418,20 @@ pub(crate) mod tests {
             .unwrap()
             .downcast::<gtk::Button>()
             .unwrap();
+        assert!(primary.has_css_class("suggested-action"));
         primary.emit_clicked();
         primary.emit_clicked();
+        let ui = LAST_UI.with(|slot| slot.borrow().upgrade().unwrap());
+        assert_header_status(&ui);
+        assert!(status_detail_revealer(&ui).reveals_child());
+        assert_eq!(
+            find_named(ui.shell.root.upcast_ref(), "status-detail")
+                .unwrap()
+                .downcast::<gtk::Label>()
+                .unwrap()
+                .text(),
+            texts.ux.auth_possible
+        );
         // A read-only preview always comes first, and only once.
         let preview = next_request(&requests);
         assert!(matches!(preview.request, DaemonRequest::PreviewProfile(_)));
@@ -2253,6 +2517,10 @@ pub(crate) mod tests {
         assert!(requests.try_recv().is_err(), "double launch submits once");
         let settings = gtk::Settings::default().unwrap();
         let original_font = settings.gtk_font_name();
+        // This check defines its own text scale (Sans 22 = 200 %), so it runs
+        // at the standard 96 DPI even inside the large-text screenshot matrix.
+        let original_dpi = settings.gtk_xft_dpi();
+        settings.set_gtk_xft_dpi(96 * 1024);
         settings.set_gtk_font_name(Some("Sans 22"));
         for language in [
             routelane::config::Language::Tr,
@@ -2284,16 +2552,25 @@ pub(crate) mod tests {
             list.group.add(&row.row);
             shell.add_fixed_page(Section::Applications, &list.root);
             shell.select(Section::Applications);
-            shell.status_row.set_title(language.texts().routing_active);
-            shell.primary.set_label(language.texts().disable_routing);
+            shell.set_status(
+                language.texts().routing_active,
+                language.texts().routing_active,
+            );
+            shell.primary.set_label(language.texts().dashboard.disable);
             assert!(
                 shell.root.measure(gtk::Orientation::Horizontal, -1).0 <= 536,
                 "200% text must not force a wide window"
             );
+            let header = adw::HeaderBar::new();
+            header.set_title_widget(Some(&shell.status));
+            header.pack_start(&shell.primary);
+            let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            body.append(&header);
+            body.append(&shell.root);
             let preview = adw::Window::builder()
                 .default_width(560)
                 .default_height(600)
-                .content(&shell.root)
+                .content(&body)
                 .build();
             preview.present();
             wait_for(|| shell.root.width() > 0);
@@ -2303,6 +2580,12 @@ pub(crate) mod tests {
                 shell.root.height()
             );
             assert!(shell.root.width() <= 560);
+            assert!(
+                preview.width() <= 560 && preview.height() <= 600,
+                "the header and content fit the large-text window: {} × {}",
+                preview.width(),
+                preview.height()
+            );
             assert!(shell.primary.is_mapped());
             shell.select(Section::Overview);
             drain();
@@ -2312,6 +2595,7 @@ pub(crate) mod tests {
             preview.destroy();
         }
         settings.set_gtk_font_name(original_font.as_deref());
+        settings.set_gtk_xft_dpi(original_dpi);
         window.destroy();
         drain();
         assert_primary_selection_is_confirmed_cancel_safe_and_reopens(&app, texts);
@@ -2813,19 +3097,27 @@ pub(crate) mod tests {
         assert_eq!(stack.visible_child_name().as_deref(), Some("connections"));
         ui.shell.select(Section::Overview);
         drain();
+        assert_header_status(&ui);
+        assert_main_menu_and_dialogs(&window, texts);
         // Broadway has no browser client to acknowledge a resize of a mapped
         // window. Exercise the same widgets in a fresh, initially narrow surface.
         let narrow_shell = Shell::new(texts);
         let narrow_overview = Overview::new(texts);
         narrow_overview.update(&ui.profile.borrow(), &ui.controller.session());
         narrow_shell.add_page(Section::Overview, &narrow_overview.root);
-        narrow_shell.status_row.set_title(texts.routing_inactive);
+        narrow_shell.set_status(texts.routing_inactive, texts.routing_inactive);
         narrow_shell.primary.set_label(texts.dashboard.enable);
+        let header = adw::HeaderBar::new();
+        header.set_title_widget(Some(&narrow_shell.status));
+        header.pack_start(&narrow_shell.primary);
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        body.append(&header);
+        body.append(&narrow_shell.root);
         let narrow = adw::Window::builder()
             .title("RouteLane")
             .default_width(420)
             .default_height(760)
-            .content(&narrow_shell.root)
+            .content(&body)
             .build();
         narrow.present();
         wait_for(|| narrow.width() > 0);
