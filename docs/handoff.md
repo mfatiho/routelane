@@ -2,6 +2,15 @@
 
 Güncelleme: 11 Kasım 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
+## En son kayıt — arayüz incelemesinin kalan işleri (12 Kasım 2026)
+
+- Kullanıcı `/sous-chef:fire` ile "önerdiğin şekilde bütün düzeltmeleri yap" dedi; iki Codex bileti, baş aşçı satır satır inceleme ve yerel doğrulama:
+  - `3517e2b` tasarımı koruyan düzeltmeler: onaylarda başlık, geri alınabilir işlemler `suggested-action` (yönlendirme etkinleştirme, uygulama taşıma, kapsam/ana bağlantı, dil yeniden başlatma), silme/temizleme/artık kurtarma/sistem ana hattı `destructive-action`; `AdwStatusPage` boş durumlar; olaylarda teknik kod "Teknik ayrıntılar" altında; bağlantı yokken düzenleyicide not; kota çubuğu ve grafik renkleri temadan; ayrıntı penceresinde başlık çubuğu. Form hata satırına baştan bir satırlık yer ayrıldı (açık pencere daha büyük minimuma güvenilir biçimde büyümüyor).
+  - `22e4ac1` görünümü değiştiren iki iş (ayrı commit, tek başına geri alınabilir): durum kartı kalktı; başlık çubuğunda solda yönlendirme düğmesi (yalnız Etkinleştir mavi), ortada "RouteLane / durum", sağda ana menü (Tercihler Ctrl+,, Klavye kısayolları Ctrl+?, Hakkında; F10). Durumdan farklı açıklama (yetkilendirme ipucu) sekmelerin üstünde ince satırda.
+  - `dab152b` Bağlantılar satırında Düzenle/Sil satır menüsünde (iki bilette atlanmıştı); boş açıklama satırı gizleniyor.
+- Doğrulama (`dab152b`): rootless 637 passed, 0 failed; GTK smoke açık/koyu/560×600/120 DPI, TR/EN, ekran görüntüleri incelendi; fmt, clippy iki özellik seti temiz. Gerçek GNOME oturumunda ekran okuyucu, yüksek kontrast ve gerçek pencere yöneticisinde form büyümesi NOT VERIFIED. Push yapılmadı.
+- Rapor (özel): https://claude.ai/artifact/16LVRKQqvuXfu1Zjhm7L58
+
 ## En son kayıt — duyarlı düzen ve sabit liste başlıkları (12 Kasım 2026)
 
 - Kullanıcı Genel Bakış'ı onayladı (Bağlantılar grubu kalıyor), Tercihler'in kapanma düzeltmesinin canlıda çalıştığını doğruladı ve tasarıma en az dokunan duyarlı düzen ile Kurallar/Uygulamalar'da sabit başlık istedi.
