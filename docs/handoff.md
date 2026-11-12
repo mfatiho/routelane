@@ -2,6 +2,13 @@
 
 Güncelleme: 11 Kasım 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
+## En son kayıt — duyarlı düzen ve sabit liste başlıkları (12 Kasım 2026)
+
+- Kullanıcı Genel Bakış'ı onayladı (Bağlantılar grubu kalıyor), Tercihler'in kapanma düzeltmesinin canlıda çalıştığını doğruladı ve tasarıma en az dokunan duyarlı düzen ile Kurallar/Uygulamalar'da sabit başlık istedi.
+- `761cdf4`: sekmeler `AdwSqueezer` ile darda yalnız ikon; Kurallar/Uygulamalar'da Ekle + arama sabit, liste kendi kaydırıcısında (`list-scroll`; `ListViewState` buna bağlı); Bağlantılar'da 7 günlük yazı kırılıyor (360 px'e sığıyor); formlarda hata, İptal ve Kaydet altta sabit. Bağlantılar sayfası bütün olarak kaymaya devam ediyor.
+- Doğrulama: rootless 631 passed, 0 failed; GTK smoke açık/koyu/560×600/120 DPI, TR/EN; yeni smoke kontrolleri RED→GREEN. Broadway açık pencereyi 360 px'e küçültemiyor; 360 px ölçülen minimumlarla ve 420 px taze pencereyle kanıtlandı.
+- Kalan isteğe bağlı işler (raporda): üst durum kartı, ana menü, ayrıntı penceresi başlık çubuğu, onay renkleri, yazım, boş durumlar, Bağlantılar satır menüsü, Olaylar teknik kodu, boş bağlantı seçimi, grafik renkleri. Push yapılmadı.
+
 ## En son kayıt — GNOME HIG arayüz incelemesi, aşama 1: Genel Bakış (11 Kasım 2026)
 
 - Kullanıcı bir UI/UX inceleme briefi verdi; rapor ve üç tasarım yaklaşımı: https://claude.ai/artifact/16LVRKQqvuXfu1Zjhm7L58 (özel). Kullanıcı **A: yerel Adwaita** yaklaşımını seçti.
