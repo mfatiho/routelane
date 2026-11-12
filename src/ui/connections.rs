@@ -861,6 +861,14 @@ impl ConnectionsPage {
                 let label = gtk::Label::new(Some(&seven_day_totals(usage, self.texts)));
                 label.set_widget_name(&format!("lane-usage-{}", id.as_str()));
                 label.add_css_class("caption");
+                // One line on wide windows; wraps instead of widening the
+                // page on narrow ones.
+                label.set_wrap(true);
+                label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+                label.set_max_width_chars(28);
+                label.set_width_chars(10);
+                label.set_justify(gtk::Justification::Right);
+                label.set_xalign(1.0);
                 box_.append(&label);
             }
         }

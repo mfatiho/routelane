@@ -23,6 +23,68 @@ impl Section {
     }
 }
 
+fn navigation_bar(stack: &gtk::Stack, texts: Texts, labels: bool) -> gtk::Box {
+    let nav = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    nav.set_widget_name(if labels {
+        "navigation-full"
+    } else {
+        "navigation-compact"
+    });
+    let mut first: Option<gtk::ToggleButton> = None;
+    for (section, label, icon) in [
+        (Section::Overview, texts.ux.overview, "view-grid-symbolic"),
+        (Section::Rules, texts.ux.rules, "view-list-symbolic"),
+        (
+            Section::Applications,
+            texts.ux.applications,
+            "application-x-executable-symbolic",
+        ),
+        (
+            Section::Connections,
+            texts.ux.connections,
+            "network-wired-symbolic",
+        ),
+        (
+            Section::Events,
+            texts.ux.events,
+            "document-open-recent-symbolic",
+        ),
+    ] {
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        content.append(&gtk::Image::from_icon_name(icon));
+        if labels {
+            content.append(&gtk::Label::new(Some(label)));
+        }
+        let button = gtk::ToggleButton::builder()
+            .child(&content)
+            .tooltip_text(label)
+            .build();
+        // Icon-only tabs keep their name for screen readers.
+        button.update_property(&[gtk::accessible::Property::Label(label)]);
+        button.set_widget_name(section.name());
+        if let Some(first) = &first {
+            button.set_group(Some(first));
+        } else {
+            first = Some(button.clone());
+        }
+        button.set_active(
+            stack
+                .visible_child_name()
+                .map_or(section == Section::Overview, |name| name == section.name()),
+        );
+        let pages = stack.clone();
+        button.connect_clicked(move |_| pages.set_visible_child_name(section.name()));
+        let button_update = button.downgrade();
+        stack.connect_visible_child_name_notify(move |stack| {
+            if let Some(button) = button_update.upgrade() {
+                button.set_active(stack.visible_child_name().as_deref() == Some(section.name()));
+            }
+        });
+        nav.append(&button);
+    }
+    nav
+}
+
 #[derive(Clone)]
 pub struct Shell {
     pub root: gtk::Box,
@@ -72,60 +134,17 @@ impl Shell {
             .hhomogeneous(false)
             .build();
         stack.set_widget_name("sections");
-        let nav = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let mut first: Option<gtk::ToggleButton> = None;
-        for (section, label, icon) in [
-            (Section::Overview, texts.ux.overview, "view-grid-symbolic"),
-            (Section::Rules, texts.ux.rules, "view-list-symbolic"),
-            (
-                Section::Applications,
-                texts.ux.applications,
-                "application-x-executable-symbolic",
-            ),
-            (
-                Section::Connections,
-                texts.ux.connections,
-                "network-wired-symbolic",
-            ),
-            (
-                Section::Events,
-                texts.ux.events,
-                "document-open-recent-symbolic",
-            ),
-        ] {
-            let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            content.append(&gtk::Image::from_icon_name(icon));
-            content.append(&gtk::Label::new(Some(label)));
-            let button = gtk::ToggleButton::builder()
-                .child(&content)
-                .tooltip_text(label)
-                .build();
-            button.set_widget_name(section.name());
-            if let Some(first) = &first {
-                button.set_group(Some(first));
-            } else {
-                first = Some(button.clone());
-            }
-            if section == Section::Overview {
-                button.set_active(true);
-            }
-            let pages = stack.clone();
-            button.connect_clicked(move |_| pages.set_visible_child_name(section.name()));
-            let button_update = button.downgrade();
-            stack.connect_visible_child_name_notify(move |stack| {
-                if let Some(button) = button_update.upgrade() {
-                    button
-                        .set_active(stack.visible_child_name().as_deref() == Some(section.name()));
-                }
-            });
-            nav.append(&button);
-        }
-        let navigation = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Automatic)
-            .vscrollbar_policy(gtk::PolicyType::Never)
-            .propagate_natural_height(true)
-            .child(&nav)
+        // The same tabs twice: icon and label, and icon only for narrow
+        // windows. The squeezer shows the first one that fits, so the tab bar
+        // never needs horizontal scrolling (libadwaita 1.1 has no breakpoints).
+        let navigation = adw::Squeezer::builder()
+            .homogeneous(false)
+            .xalign(0.0)
+            .transition_type(adw::SqueezerTransitionType::None)
             .build();
+        navigation.set_widget_name("navigation");
+        navigation.add(&navigation_bar(&stack, texts, true));
+        navigation.add(&navigation_bar(&stack, texts, false));
         root.append(&navigation);
         root.append(&stack);
         Self {
@@ -134,6 +153,12 @@ impl Shell {
             primary,
             stack,
         }
+    }
+
+    /// A page that scrolls its own content (fixed header above a list).
+    pub fn add_fixed_page(&self, section: Section, child: &impl IsA<gtk::Widget>) {
+        child.as_ref().set_vexpand(true);
+        self.stack.add_named(child, Some(section.name()));
     }
 
     pub fn add_page(&self, section: Section, child: &impl IsA<gtk::Widget>) {

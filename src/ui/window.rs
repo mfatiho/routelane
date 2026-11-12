@@ -1066,8 +1066,8 @@ fn build_window_with_repository(
     );
     let events_page = EventsPage::new(&window, texts, controller.clone());
     shell.add_page(Section::Overview, &overview.root);
-    shell.add_page(Section::Rules, &rules.root);
-    shell.add_page(Section::Applications, &applications.root);
+    shell.add_fixed_page(Section::Rules, &rules.root);
+    shell.add_fixed_page(Section::Applications, &applications.root);
     shell.add_page(Section::Connections, &connections.list.root);
     shell.add_page(Section::Events, &events_page.root);
     let toast = adw::ToastOverlay::new();
@@ -1489,6 +1489,35 @@ pub(crate) mod tests {
         }
         None
     }
+    /// The first mapped (visible on screen) descendant with this widget name.
+    fn find_mapped(widget: &gtk::Widget, name: &str) -> Option<gtk::Widget> {
+        if widget.is_mapped() && widget.widget_name() == name {
+            return Some(widget.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(found) = find_mapped(&current, name) {
+                return Some(found);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+
+    /// The widget lies fully inside `window` horizontally and vertically.
+    fn fully_inside(widget: &impl IsA<gtk::Widget>, window: &impl IsA<gtk::Widget>) -> bool {
+        let window = window.as_ref();
+        widget
+            .as_ref()
+            .compute_bounds(window)
+            .is_some_and(|bounds| {
+                bounds.x() >= 0.0
+                    && bounds.y() >= 0.0
+                    && bounds.x() + bounds.width() <= window.width() as f32 + 0.5
+                    && bounds.y() + bounds.height() <= window.height() as f32 + 0.5
+            })
+    }
+
     fn find_button(widget: &gtk::Widget, label: &str) -> Option<gtk::Button> {
         if let Some(button) = widget.downcast_ref::<gtk::Button>() {
             if button.label().as_deref() == Some(label) {
@@ -1696,6 +1725,21 @@ pub(crate) mod tests {
                     .emit_by_name::<()>("activate", &[]);
                 let feedback = find_named(dialogs[0].upcast_ref(), "form-feedback").unwrap();
                 wait_for(|| feedback.is_visible());
+                drain();
+                assert!(
+                    fully_inside(&feedback, &dialogs[0]),
+                    "the form error stays visible next to Save"
+                );
+                let save = find_button(dialogs[0].upcast_ref(), texts.ux.save).unwrap();
+                let bounds = save.compute_bounds(&dialogs[0]).unwrap();
+                assert!(
+                    fully_inside(&save, &dialogs[0])
+                        && bounds.y() + bounds.height() + 12.0 <= dialogs[0].height() as f32,
+                    "Save stays fully visible, with its margin, when the form shows an error: \
+                     bottom {} of {}",
+                    bounds.y() + bounds.height(),
+                    dialogs[0].height()
+                );
                 let focus = gtk::prelude::GtkWindowExt::focus(&dialogs[0]).unwrap();
                 assert!(
                     focus == target.clone().upcast::<gtk::Widget>() || focus.is_ancestor(&target),
@@ -1877,8 +1921,9 @@ pub(crate) mod tests {
         let switch = find_named(&first, "rule-enable").unwrap();
         switch.grab_focus();
         drain();
+        // The page root holds the fixed header and the list's own scroller.
         let root = first
-            .ancestor(adw::PreferencesGroup::static_type())
+            .ancestor(gtk::ScrolledWindow::static_type())
             .unwrap()
             .parent()
             .unwrap();
@@ -1888,12 +1933,25 @@ pub(crate) mod tests {
             .unwrap();
         query.set_text("host");
         query.emit_by_name::<()>("search-changed", &[]);
-        let scroll = root
-            .ancestor(gtk::ScrolledWindow::static_type())
+        let scroll = find_named(&root, "list-scroll")
             .unwrap()
             .downcast::<gtk::ScrolledWindow>()
             .unwrap();
         wait_for(|| scroll.vadjustment().upper() > scroll.vadjustment().page_size());
+        for fixed in [
+            query.clone().upcast::<gtk::Widget>(),
+            find_button(
+                &root.ancestor(gtk::Stack::static_type()).unwrap(),
+                texts.add_rule,
+            )
+            .unwrap()
+            .upcast(),
+        ] {
+            assert!(
+                !fixed.is_ancestor(&scroll),
+                "the add button and search stay fixed above the scrolling list"
+            );
+        }
         scroll.vadjustment().set_value(120.0);
         let page_state = crate::ui::list_page::ListViewState::capture(&root);
         assert_eq!(page_state.focused_rule, Some("rule-0".into()));
@@ -2180,7 +2238,7 @@ pub(crate) mod tests {
                 vec![],
             );
             list.group.add(&row.row);
-            shell.add_page(Section::Applications, &list.root);
+            shell.add_fixed_page(Section::Applications, &list.root);
             shell.select(Section::Applications);
             shell.status_row.set_title(language.texts().routing_active);
             shell.primary.set_label(language.texts().disable_routing);
@@ -2707,6 +2765,22 @@ pub(crate) mod tests {
             narrow.width() <= 420 && narrow_overview.root.width() <= 420,
             "overview fits a narrow window"
         );
+        drain();
+        let shown = find_named(narrow_shell.root.upcast_ref(), "navigation")
+            .unwrap()
+            .downcast::<adw::Squeezer>()
+            .unwrap()
+            .visible_child()
+            .expect("one tab layout is shown");
+        assert_eq!(shown.widget_name(), "navigation-compact");
+        for section in ["overview", "rules", "applications", "connections", "events"] {
+            let button = find_mapped(&shown, section)
+                .unwrap_or_else(|| panic!("navigation button {section} is shown"));
+            assert!(
+                fully_inside(&button, &narrow),
+                "navigation button {section} fits a 420 px window without scrolling"
+            );
+        }
         narrow_shell.primary.grab_focus();
         screenshot(&narrow, &format!("overview-narrow-{tag}.png"));
         narrow.destroy();
@@ -2724,6 +2798,15 @@ pub(crate) mod tests {
             );
         }
         assert!(find_named(window.upcast_ref(), "quota-bar-vinn").is_some());
+        assert!(
+            stack
+                .child_by_name("connections")
+                .unwrap()
+                .measure(gtk::Orientation::Horizontal, -1)
+                .0
+                <= 360,
+            "Connections fits a 360 px window"
+        );
         let totals = find_named(window.upcast_ref(), "lane-usage-ethernet")
             .unwrap()
             .downcast::<gtk::Label>()

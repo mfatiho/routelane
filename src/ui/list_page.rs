@@ -12,6 +12,21 @@ pub struct ListViewState {
     neighbors: Vec<RuleId>,
 }
 
+/// The scrolled window that moves the list: the page's own list scroller when
+/// the header is fixed, otherwise the scroller that holds the whole page.
+fn list_scroll(root: &gtk::Widget) -> Option<gtk::ScrolledWindow> {
+    let mut own = None;
+    descendants(root, &mut |widget| {
+        if own.is_none() && widget.widget_name() == "list-scroll" {
+            own = widget.downcast_ref::<gtk::ScrolledWindow>().cloned();
+        }
+    });
+    own.or_else(|| {
+        root.ancestor(gtk::ScrolledWindow::static_type())
+            .and_then(|w| w.downcast::<gtk::ScrolledWindow>().ok())
+    })
+}
+
 fn descendants(widget: &gtk::Widget, action: &mut impl FnMut(&gtk::Widget)) {
     action(widget);
     let mut child = widget.first_child();
@@ -62,9 +77,7 @@ impl ListViewState {
                     .collect()
             })
             .unwrap_or_default();
-        let scroll = root
-            .ancestor(gtk::ScrolledWindow::static_type())
-            .and_then(|w| w.downcast::<gtk::ScrolledWindow>().ok())
+        let scroll = list_scroll(root)
             .map(|w| w.vadjustment().value())
             .unwrap_or(0.0);
         Self {
@@ -123,11 +136,7 @@ impl ListPage {
                 .unwrap_or_else(|| self.add.clone().upcast())
                 .grab_focus();
         }
-        if let Some(scroll) = self
-            .root
-            .ancestor(gtk::ScrolledWindow::static_type())
-            .and_then(|w| w.downcast::<gtk::ScrolledWindow>().ok())
-        {
+        if let Some(scroll) = list_scroll(self.root.upcast_ref()) {
             let adjustment = scroll.vadjustment();
             let value = state.scroll;
             glib::idle_add_local_once(move || {
@@ -136,12 +145,21 @@ impl ListPage {
             });
         }
     }
+    /// Rules and Applications keep the add button and search fixed above a
+    /// list that scrolls on its own; other pages scroll as a whole.
+    pub fn has_fixed_header(section: Section) -> bool {
+        matches!(section, Section::Rules | Section::Applications)
+    }
+
     pub fn new(texts: Texts, section: Section) -> Self {
+        let fixed = Self::has_fixed_header(section);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
         root.set_margin_top(12);
-        root.set_margin_bottom(24);
         root.set_margin_start(12);
         root.set_margin_end(12);
+        if !fixed {
+            root.set_margin_bottom(24);
+        }
         let add = gtk::Button::with_label(match section {
             Section::Applications => texts.add_application,
             Section::Connections => texts.ux.add_connection,
@@ -169,9 +187,24 @@ impl ListPage {
         root.append(&feedback);
         let empty = gtk::Label::builder().wrap(true).xalign(0.0).build();
         empty.add_css_class("dim-label");
-        root.append(&empty);
         let group = adw::PreferencesGroup::new();
-        root.append(&group);
+        if fixed {
+            let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+            body.set_margin_bottom(24);
+            body.append(&empty);
+            body.append(&group);
+            let scroll = gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .vscrollbar_policy(gtk::PolicyType::Automatic)
+                .vexpand(true)
+                .child(&body)
+                .build();
+            scroll.set_widget_name("list-scroll");
+            root.append(&scroll);
+        } else {
+            root.append(&empty);
+            root.append(&group);
+        }
         Self {
             root,
             group,

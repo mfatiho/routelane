@@ -24,7 +24,7 @@ impl Form {
             .orientation(gtk::Orientation::Vertical)
             .spacing(12)
             .margin_top(24)
-            .margin_bottom(24)
+            .margin_bottom(12)
             .margin_start(24)
             .margin_end(24)
             .build();
@@ -38,20 +38,31 @@ impl Form {
         feedback.set_widget_name("form-feedback");
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         buttons.set_halign(gtk::Align::End);
+        buttons.set_margin_start(24);
+        buttons.set_margin_end(24);
+        buttons.set_margin_top(12);
+        buttons.set_margin_bottom(24);
         let cancel = gtk::Button::with_label(texts.cancel);
         let submit = gtk::Button::with_label(texts.ux.save);
         submit.add_css_class("suggested-action");
         buttons.append(&cancel);
         buttons.append(&submit);
         body.append(&fields);
-        body.append(&feedback);
-        body.append(&buttons);
+        // Fields scroll when the window is short; the form error, Cancel and
+        // Save stay pinned below them so they are never pushed out of view.
+        feedback.set_margin_start(24);
+        feedback.set_margin_end(24);
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
+            .vexpand(true)
             .child(&body)
             .build();
-        dialog.set_content(Some(&scroll));
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&scroll);
+        content.append(&feedback);
+        content.append(&buttons);
+        dialog.set_content(Some(&content));
         dialog.set_default_widget(Some(&submit));
         let close = dialog.downgrade();
         cancel.connect_clicked(move |_| {
