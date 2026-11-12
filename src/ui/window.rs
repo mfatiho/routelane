@@ -3755,9 +3755,20 @@ pub(crate) mod tests {
             ethernet.upcast_ref(),
             if tr { "Kota %62" } else { "Quota 62%" }
         ));
+        // Like Rules, a connection row keeps Edit and Delete in one menu.
+        let lane_menu = find_named(vinn.upcast_ref(), "lane-menu")
+            .expect("the connection row has a menu")
+            .downcast::<gtk::MenuButton>()
+            .unwrap();
+        for label in [texts.ux.edit, texts.delete_lane] {
+            let item = crate::ui::form::menu_action(&lane_menu, label)
+                .unwrap_or_else(|| panic!("{label} is in the row menu"));
+            assert!(item.ancestor(gtk::Popover::static_type()).is_some());
+        }
         assert!(
-            find_button(vinn.upcast_ref(), texts.ux.edit).is_some(),
-            "Edit remains available"
+            find_button(vinn.upcast_ref(), texts.ux.edit)
+                .is_none_or(|edit| edit.ancestor(gtk::Popover::static_type()).is_some()),
+            "no separate Edit button on the row"
         );
         assert!(vinn.is_activatable());
         screenshot(&window, &format!("connections-usage-detail-{tag}.png"));

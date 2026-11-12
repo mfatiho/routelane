@@ -707,14 +707,12 @@ impl ConnectionsPage {
                     );
                 }
             });
-            let edit = gtk::Button::with_label(self.texts.ux.edit);
-            edit.set_valign(gtk::Align::Center);
             let parent = self.parent.clone();
             let texts = self.texts;
             let live_profile = self.profile.clone();
             let on_save = self.on_save.clone();
             let id = lane.id.clone();
-            edit.connect_clicked(move |_| {
+            let edit: Rc<dyn Fn()> = Rc::new(move || {
                 let Some(parent) = parent.upgrade() else {
                     return;
                 };
@@ -726,15 +724,6 @@ impl ConnectionsPage {
                     on_save.clone(),
                 )
             });
-            let delete = gtk::Button::builder()
-                .icon_name("user-trash-symbolic")
-                .tooltip_text(self.texts.delete_lane)
-                .valign(gtk::Align::Center)
-                .build();
-            delete.update_property(&[
-                gtk::accessible::Property::Label(self.texts.delete_lane),
-                gtk::accessible::Property::Description(&lane.name),
-            ]);
             let parent = self.parent.clone();
             let texts = self.texts;
             let live_profile = self.profile.clone();
@@ -742,7 +731,7 @@ impl ConnectionsPage {
             let feedback = self.list.feedback.clone();
             let id = lane.id.clone();
             let title = lane.name.clone();
-            delete.connect_clicked(move |_| {
+            let delete: Rc<dyn Fn()> = Rc::new(move || {
                 let Some(parent) = parent.upgrade() else {
                     return;
                 };
@@ -779,8 +768,17 @@ impl ConnectionsPage {
                     }),
                 );
             });
-            row.add_suffix(&edit);
-            row.add_suffix(&delete);
+            // Like Rules: one row menu instead of a text button and a trash icon.
+            let menu = crate::ui::form::action_menu(
+                self.texts,
+                vec![
+                    (self.texts.ux.edit, true, edit),
+                    (self.texts.delete_lane, true, delete),
+                ],
+            );
+            menu.set_widget_name("lane-menu");
+            menu.update_property(&[gtk::accessible::Property::Description(&lane.name)]);
+            row.add_suffix(&menu);
             self.list.group.add(&row);
             self.rows.borrow_mut().push(row);
         }

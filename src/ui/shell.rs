@@ -86,7 +86,7 @@ fn navigation_bar(stack: &gtk::Stack, texts: Texts, labels: bool) -> gtk::Box {
 }
 
 fn status_detail<'a>(title: &str, detail: &'a str) -> Option<&'a str> {
-    (title != detail).then_some(detail)
+    (!detail.is_empty() && title != detail).then_some(detail)
 }
 
 #[derive(Clone)]
@@ -122,6 +122,7 @@ impl Shell {
             .child(&detail)
             .build();
         detail_revealer.set_widget_name("status-detail-revealer");
+        detail_revealer.set_visible(false);
         root.append(&detail_revealer);
         let stack = gtk::Stack::builder()
             .vexpand(true)
@@ -158,6 +159,8 @@ impl Shell {
         let detail = status_detail(title, detail);
         self.detail.set_label(detail.unwrap_or_default());
         self.detail_revealer.set_reveal_child(detail.is_some());
+        // A collapsed revealer still takes the box spacing; hide it instead.
+        self.detail_revealer.set_visible(detail.is_some());
     }
 
     /// A page that scrolls its own content (fixed header above a list).
@@ -197,6 +200,7 @@ pub(crate) mod tests {
     #[test]
     fn status_detail_is_shown_only_when_it_differs_from_the_title() {
         assert_eq!(status_detail("Inactive", "Inactive"), None);
+        assert_eq!(status_detail("Inactive", ""), None, "nothing to show");
         assert_eq!(
             status_detail("Applying", "Authorization may be requested"),
             Some("Authorization may be requested")
