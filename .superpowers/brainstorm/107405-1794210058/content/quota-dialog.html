@@ -1,0 +1,58 @@
+<h2>Kota ayarla · Bildirimler</h2>
+<p class="subtitle">VINN ayrıntısındaki “Kota ayarla” düğmesi bu pencereyi açar. Kota girilmezse uyarı yoktur; yalnız toplamlar gösterilir.</p>
+
+<style>
+  .rl-dlg{font-family:Cantarell,"Segoe UI",system-ui,sans-serif;font-size:13px;color:#1f1f1f;background:#fafafa;border:1px solid #cfcfcf;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.18);width:380px;overflow:hidden}
+  .rl-dh{display:flex;align-items:center;padding:10px 14px;background:#ebebeb;border-bottom:1px solid #d6d6d6;font-weight:600}
+  .rl-db{padding:14px;display:flex;flex-direction:column;gap:12px}
+  .rl-list{background:#fff;border:1px solid #d9d9d9;border-radius:10px}
+  .rl-row{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid #ececec}
+  .rl-row:last-child{border-bottom:none}
+  .rl-grow{flex:1}
+  .rl-s{color:#6b6b6b;font-size:12px}
+  .rl-in{border:1px solid #cfcfcf;border-radius:6px;padding:4px 8px;background:#fff;min-width:60px;text-align:right}
+  .rl-sw{width:36px;height:20px;border-radius:99px;background:#3584e4;position:relative}
+  .rl-sw:after{content:"";position:absolute;right:2px;top:2px;width:16px;height:16px;border-radius:50%;background:#fff}
+  .rl-sw.off{background:#c0c0c0}.rl-sw.off:after{left:2px;right:auto}
+  .rl-btn{border:1px solid #cfcfcf;background:#fff;border-radius:6px;padding:6px 14px;font-size:12px}
+  .rl-btn.blue{background:#3584e4;color:#fff;border-color:#3584e4}
+  .rl-note{font-family:Cantarell,"Segoe UI",system-ui,sans-serif;font-size:13px;background:#2e2e2e;color:#fff;border-radius:12px;padding:12px 14px;width:340px;box-shadow:0 6px 18px rgba(0,0,0,.25)}
+  .rl-note .s{color:#c8c8c8;font-size:12px;margin-top:3px}
+  .rl-toast{font-family:Cantarell,"Segoe UI",system-ui,sans-serif;font-size:13px;background:#303030;color:#fff;border-radius:99px;padding:9px 16px;display:inline-flex;gap:12px;align-items:center}
+  .rl-toast span{color:#99c1f1}
+</style>
+
+<div class="split">
+  <div class="mockup">
+    <div class="mockup-header">Kota ayarla — VINN</div>
+    <div class="mockup-body">
+      <div class="rl-dlg">
+        <div class="rl-dh"><span class="rl-btn">İptal</span><span style="flex:1;text-align:center">VINN kotası</span><span class="rl-btn blue">Kaydet</span></div>
+        <div class="rl-db">
+          <div class="rl-list">
+            <div class="rl-row"><span class="rl-grow">Kota sınırı kullan</span><span class="rl-sw"></span></div>
+            <div class="rl-row"><span class="rl-grow">Aylık kota</span><span class="rl-in">20</span><span>GB</span></div>
+            <div class="rl-row"><span class="rl-grow">Yenilenme günü<div class="rl-s">Her ayın bu gününde sayaç sıfırlanır</div></span><span class="rl-in">1</span></div>
+            <div class="rl-row"><span class="rl-grow">Uyarı eşiği</span><span class="rl-in">80</span><span>%</span></div>
+          </div>
+          <div class="rl-list">
+            <div class="rl-row"><span class="rl-grow">Bu dönem kullanılan<div class="rl-s">Operatörün gösterdiği değerle eşitlemek için düzeltebilirsiniz</div></span><span class="rl-in">12,4</span><span>GB</span></div>
+          </div>
+          <div class="rl-s">RouteLane trafiği kesmez; yalnız uyarı ve bildirim gösterir. Sayım bu bilgisayardaki kart trafiğidir, operatörün sayacıyla birebir tutmayabilir.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="mockup">
+    <div class="mockup-header">Bildirimler</div>
+    <div class="mockup-body" style="display:flex;flex-direction:column;gap:14px">
+      <div class="rl-s">Masaüstü bildirimi (uygulama kapalıyken de daemon gönderir):</div>
+      <div class="rl-note"><b>VINN kotasının %80'i doldu</b><div class="s">16,0 / 20 GB kullanıldı · 4 GB kaldı · 1 Aralık'ta yenilenir</div></div>
+      <div class="rl-note"><b>VINN kotası doldu</b><div class="s">20,0 GB kullanıldı. Trafik kesilmedi; operatörünüz ek ücret alabilir.</div></div>
+      <div class="rl-s">Uygulama açıkken pencerenin altında kısa bildirim:</div>
+      <div class="rl-toast">VINN kotasının %80'i doldu <span>Ayrıntı</span></div>
+      <div class="rl-s">Her eşik dönem başına bir kez bildirilir; olay geçmişine de yazılır.</div>
+    </div>
+  </div>
+</div>

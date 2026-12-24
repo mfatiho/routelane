@@ -1,0 +1,108 @@
+<h2>Kural ayrıntısı · Genel Bakış · Olay geçmişi</h2>
+<p class="subtitle">Yeni bir kural ekledikten sonra “çalışıyor mu?” sorusunun cevabı ve bir sorun olduğunda bakılacak yer.</p>
+
+<style>
+  .rl-win{font-family:Cantarell,"Segoe UI",system-ui,sans-serif;font-size:13px;color:#1f1f1f;background:#fafafa;border-radius:10px;border:1px solid #d6d6d6;overflow:hidden}
+  .rl-head{display:flex;align-items:center;gap:8px;padding:10px 14px;background:#ebebeb;border-bottom:1px solid #d6d6d6;font-weight:600}
+  .rl-head .back{font-weight:400;color:#1c71d8}
+  .rl-body{padding:14px;display:flex;flex-direction:column;gap:12px}
+  .rl-list{background:#fff;border:1px solid #d9d9d9;border-radius:10px}
+  .rl-row{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid #ececec}
+  .rl-row:last-child{border-bottom:none}
+  .rl-grow{flex:1;min-width:0}
+  .rl-t{font-weight:600}
+  .rl-s{color:#6b6b6b;font-size:12px}
+  .rl-card{background:#fff;border:1px solid #d9d9d9;border-radius:10px;padding:14px}
+  .rl-card h4{margin:0 0 8px;font-size:13px}
+  .rl-muted{color:#6b6b6b;font-size:12px}
+  .rl-btn{border:1px solid #cfcfcf;background:#fff;border-radius:6px;padding:5px 10px;font-size:12px}
+  .rl-ok{display:flex;gap:10px;align-items:center;background:#e3f4e8;border:1px solid #b9e3c6;border-radius:10px;padding:12px 14px}
+  .rl-ok b{color:#1f7a3d}
+  .rl-ico{width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:13px;flex:none}
+  .i-switch{background:#fdf0dc;color:#9a5b00}.i-ok{background:#e3f4e8;color:#1f7a3d}.i-err{background:#fde3e3;color:#c01c28}.i-info{background:#e8f1fd;color:#1c5fb8}
+  .rl-chips{display:flex;gap:6px;flex-wrap:wrap}
+  .rl-chips span{padding:4px 10px;border-radius:99px;font-size:12px;background:#ebebeb}
+  .rl-chips span.on{background:#3584e4;color:#fff}
+  .rl-live{font-family:"Source Code Pro",monospace;font-size:11.5px}
+  .rl-live .rl-row{padding:7px 12px}
+  .rl-dot{width:8px;height:8px;border-radius:50%;background:#2ec27e;display:inline-block}
+  .rl-detail{margin:6px 0 0 36px;padding:8px 10px;background:#f6f6f6;border-radius:6px;font-family:"Source Code Pro",monospace;font-size:11px;color:#444}
+  .rl-bar{height:6px;border-radius:99px;background:#e6e6e6;position:relative}
+  .rl-bar i{position:absolute;left:0;top:0;bottom:0;border-radius:99px;background:#3584e4}
+</style>
+
+<div class="cards">
+
+  <div class="card">
+    <div class="card-image">
+      <div class="rl-win">
+        <div class="rl-head"><span class="back">‹ Kurallar</span><span style="flex:1;text-align:center">chatgpt.com</span><span class="rl-btn">Düzenle</span></div>
+        <div class="rl-body">
+          <div class="rl-ok"><span class="rl-ico i-ok">✓</span>
+            <div><b>Çalışıyor</b> — son 5 dakikada 14 yeni bağlantı VINN'den çıktı<div class="rl-muted">Son eşleşme 3 sn önce · Hedef: domain · Eylem: VINN'e yönlendir</div></div>
+          </div>
+          <div class="rl-card">
+            <div style="display:flex;align-items:center;gap:8px"><h4 style="margin:0">Canlı bağlantılar</h4><span class="rl-dot"></span><span class="rl-muted">yalnız bu kural</span><span style="flex:1"></span><span class="rl-btn">Duraklat</span></div>
+            <div class="rl-list rl-live" style="margin-top:8px">
+              <div class="rl-row"><span>14:32:05</span><span class="rl-grow">→ 104.18.32.47:443 TCP</span><span class="rl-muted">VINN</span></div>
+              <div class="rl-row"><span>14:32:05</span><span class="rl-grow">→ 172.64.155.209:443 UDP</span><span class="rl-muted">VINN</span></div>
+              <div class="rl-row"><span>14:31:40</span><span class="rl-grow">→ 104.18.32.47:443 TCP</span><span class="rl-muted">VINN</span></div>
+            </div>
+            <div class="rl-muted" style="margin-top:6px">Tarayıcıda siteyi açın; satırlar burada anında görünür.</div>
+          </div>
+          <div class="rl-card" style="border-color:#f0d2b8;background:#fffaf3">
+            <h4>⚠ Bu kuralın dışında kalan olabilir</h4>
+            <div class="rl-muted">Domain kuralları yalnız tam adı kapsar. Yönlendirme yapan adresler (ör. releases.openai.com) ayrı kural ister. <span style="color:#1c71d8">Nasıl kontrol ederim?</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body"><h3>1 · Kural (veya uygulama) ayrıntısı</h3><p>Üstte tek cümlelik “Çalışıyor / Henüz bağlantı yok / Hat kullanılamıyor” durumu; altında yalnız bu kurala ait canlı liste. Uygulama ayrıntısı aynı düzende.</p></div>
+  </div>
+
+  <div class="card">
+    <div class="card-image">
+      <div class="rl-win">
+        <div class="rl-head">Genel Bakış</div>
+        <div class="rl-body">
+          <div class="rl-card">
+            <h4>Veri kullanımı (bu dönem)</h4>
+            <div class="rl-row" style="padding:6px 0;border:none"><span class="rl-grow">VINN</span><span class="rl-muted">12,4 / 20 GB</span></div>
+            <div class="rl-bar"><i style="width:62%"></i></div>
+            <div class="rl-row" style="padding:10px 0 0;border:none"><span class="rl-grow">Ethernet</span><span class="rl-muted">↓ 48 GB ↑ 6,2 GB</span></div>
+          </div>
+          <div class="rl-card">
+            <div style="display:flex"><h4 style="margin:0">Son olaylar</h4><span style="flex:1"></span><span style="color:#1c71d8;font-size:12px">Tümünü göster ›</span></div>
+            <div class="rl-row" style="padding:8px 0;border-bottom:1px solid #ececec"><span class="rl-ico i-switch">⇄</span><span class="rl-grow">Ethernet kesildi, VINN'e geçildi<div class="rl-s">Bugün 09:14</div></span></div>
+            <div class="rl-row" style="padding:8px 0;border-bottom:1px solid #ececec"><span class="rl-ico i-ok">✓</span><span class="rl-grow">Ethernet'e geri dönüldü<div class="rl-s">Bugün 09:21 · 7 dk yedekte, 410 MB</div></span></div>
+            <div class="rl-row" style="padding:8px 0;border:none"><span class="rl-ico i-info">＋</span><span class="rl-grow">“chatgpt.com” kuralı uygulandı<div class="rl-s">Dün 16:02</div></span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body"><h3>2 · Genel Bakış'a iki kart</h3><p>Kotalı hatların çubuğu ve son 3 olay. “Tümünü göster” olay geçmişi sayfasını açar.</p></div>
+  </div>
+
+  <div class="card">
+    <div class="card-image">
+      <div class="rl-win">
+        <div class="rl-head"><span class="back">‹ Genel Bakış</span><span style="flex:1;text-align:center">Olay geçmişi</span><span class="rl-btn">Temizle</span></div>
+        <div class="rl-body">
+          <div class="rl-chips"><span class="on">Tümü</span><span>Sorunlar</span><span>Geçişler</span><span>Kurallar</span><span>Kota</span></div>
+          <div class="rl-list">
+            <div class="rl-row" style="flex-wrap:wrap"><span class="rl-ico i-err">!</span><span class="rl-grow">Yönlendirme uygulanamadı, önceki ayar geri yüklendi<div class="rl-s">Bugün 11:05 · Profil: Varsayılan</div></span><span class="rl-muted">⌄</span>
+              <div class="rl-detail" style="flex-basis:100%">DAEMON_RECONCILIATION_FAILED · live kernel state differs from the exact journaled pending commit; rollback: ok</div>
+            </div>
+            <div class="rl-row"><span class="rl-ico i-switch">%</span><span class="rl-grow">VINN kotasının %80'i kullanıldı<div class="rl-s">Bugün 10:40 · 16,0 / 20 GB</div></span></div>
+            <div class="rl-row"><span class="rl-ico i-switch">⇄</span><span class="rl-grow">Ethernet kesildi, VINN'e geçildi<div class="rl-s">Bugün 09:14 · IPv4 ve IPv6</div></span></div>
+            <div class="rl-row"><span class="rl-ico i-ok">✓</span><span class="rl-grow">Ethernet'e geri dönüldü<div class="rl-s">Bugün 09:21 · 7 dk yedekte, 410 MB</div></span></div>
+            <div class="rl-row"><span class="rl-ico i-info">＋</span><span class="rl-grow">“chatgpt.com” kuralı uygulandı<div class="rl-s">Dün 16:02</div></span></div>
+          </div>
+          <div class="rl-muted">Son 30 gün saklanır, yalnız bu bilgisayarda. Hata satırına tıklayınca teknik ayrıntı açılır.</div>
+        </div>
+      </div>
+    </div>
+    <div class="card-body"><h3>3 · Olay geçmişi sayfası</h3><p>Sade dilde başlık, altında saat ve bağlam. Filtre çipleri; hatalarda açılır teknik ayrıntı (kopyalanabilir).</p></div>
+  </div>
+
+</div>

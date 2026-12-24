@@ -1,0 +1,39 @@
+<h2>Canlı bağlantılar — sunucu adıyla</h2>
+<p class="subtitle">Her satırda IP'nin yanında bağlantının gittiği sunucu adı. Tam URL (yol) HTTPS'te şifreli olduğu için gösterilmez.</p>
+
+<style>
+  .rl-card{font-family:Cantarell,"Segoe UI",system-ui,sans-serif;font-size:13px;color:#1f1f1f;background:#fff;border:1px solid #d9d9d9;border-radius:10px;padding:14px;max-width:760px}
+  .rl-card h4{margin:0;font-size:13px}
+  .rl-muted{color:#6b6b6b;font-size:12px}
+  .rl-btn{border:1px solid #cfcfcf;background:#fff;border-radius:6px;padding:5px 10px;font-size:12px}
+  .rl-dot{width:8px;height:8px;border-radius:50%;background:#2ec27e;display:inline-block}
+  table.rl{width:100%;border-collapse:collapse;margin-top:10px;font-size:12px}
+  table.rl th{text-align:left;color:#6b6b6b;font-weight:600;padding:6px 8px;border-bottom:1px solid #e3e3e3}
+  table.rl td{padding:7px 8px;border-bottom:1px solid #f0f0f0;vertical-align:top}
+  table.rl td.m{font-family:"Source Code Pro",monospace;font-size:11.5px}
+  .host{font-weight:600}
+  .src{font-size:10.5px;padding:1px 6px;border-radius:99px;margin-left:6px}
+  .s-dns{background:#e8f1fd;color:#1c5fb8}.s-sni{background:#e3f4e8;color:#1f7a3d}.s-rule{background:#efe6fb;color:#613583}.s-none{background:#eee;color:#666}
+</style>
+
+<div class="mockup">
+  <div class="mockup-header">Kural ayrıntısı → Canlı bağlantılar (v2)</div>
+  <div class="mockup-body">
+    <div class="rl-card">
+      <div style="display:flex;align-items:center;gap:8px"><h4>Canlı bağlantılar</h4><span class="rl-dot"></span><span class="rl-muted">yalnız bu kural</span><span style="flex:1"></span><span class="rl-btn">Duraklat</span></div>
+      <table class="rl">
+        <tr><th>Saat</th><th>Sunucu</th><th>Adres</th><th>Hat</th></tr>
+        <tr><td class="m">14:32:05</td><td><span class="host">chatgpt.com</span><span class="src s-dns">DNS</span></td><td class="m">104.18.32.47:443 TCP</td><td>VINN</td></tr>
+        <tr><td class="m">14:32:05</td><td><span class="host">chatgpt.com</span><span class="src s-dns">DNS</span></td><td class="m">172.64.155.209:443 UDP</td><td>VINN</td></tr>
+        <tr><td class="m">14:31:58</td><td><span class="host">cdn.oaistatic.com</span><span class="src s-dns">DNS</span></td><td class="m">104.18.41.210:443 TCP</td><td>VINN</td></tr>
+        <tr><td class="m">14:31:40</td><td><span class="host">chatgpt.com</span><span class="src s-rule">kuraldan</span></td><td class="m">104.18.32.47:443 TCP</td><td>VINN</td></tr>
+        <tr><td class="m">14:31:12</td><td><span class="host" style="color:#888">bilinmiyor</span><span class="src s-none">—</span></td><td class="m">203.0.113.9:443 TCP</td><td>VINN</td></tr>
+      </table>
+      <div class="rl-muted" style="margin-top:8px">
+        Rozet adın nereden geldiğini söyler: <b>DNS</b> = bu bilgisayarın yaptığı DNS sorgusunun cevabı ·
+        <b>kuraldan</b> = adres yalnız bu kuralın domainine ait · <b>bilinmiyor</b> = ad tespit edilemedi.
+        Aynı IP birden çok siteye hizmet verebilir (CDN), bu yüzden ad “en iyi tahmin”dir.
+      </div>
+    </div>
+  </div>
+</div>

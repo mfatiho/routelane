@@ -1,0 +1,146 @@
+<h2>Bağlantılar → VINN ayrıntısı</h2>
+<p class="subtitle">Soldaki liste mevcut “Bağlantılar” sekmesi; her satıra küçük bir kullanım özeti eklendi. Bir satıra tıklayınca sağdaki ayrıntı sayfası açılır.</p>
+
+<style>
+  .rl-win{font-family:Cantarell,"Segoe UI",system-ui,sans-serif;font-size:13px;color:#1f1f1f;background:#fafafa;border-radius:10px;border:1px solid #d6d6d6;overflow:hidden}
+  .rl-head{display:flex;align-items:center;gap:8px;padding:10px 14px;background:#ebebeb;border-bottom:1px solid #d6d6d6;font-weight:600}
+  .rl-head .back{font-weight:400;color:#1c71d8}
+  .rl-body{padding:14px;display:flex;flex-direction:column;gap:14px}
+  .rl-list{background:#fff;border:1px solid #d9d9d9;border-radius:10px}
+  .rl-row{display:flex;align-items:center;gap:10px;padding:11px 14px;border-bottom:1px solid #ececec}
+  .rl-row:last-child{border-bottom:none}
+  .rl-row .t{font-weight:600}
+  .rl-row .s{color:#6b6b6b;font-size:12px}
+  .rl-grow{flex:1;min-width:0}
+  .rl-pill{font-size:11px;padding:2px 8px;border-radius:99px;background:#e8f1fd;color:#1c5fb8}
+  .rl-pill.warn{background:#fdf0dc;color:#9a5b00}
+  .rl-pill.ok{background:#e3f4e8;color:#1f7a3d}
+  .rl-bar{height:8px;border-radius:99px;background:#e6e6e6;position:relative;overflow:visible}
+  .rl-bar i{position:absolute;left:0;top:0;bottom:0;border-radius:99px;background:#3584e4}
+  .rl-bar b{position:absolute;top:-4px;bottom:-4px;width:2px;background:#c64600}
+  .rl-card{background:#fff;border:1px solid #d9d9d9;border-radius:10px;padding:14px}
+  .rl-card h4{margin:0 0 8px;font-size:13px}
+  .rl-big{font-size:22px;font-weight:700}
+  .rl-muted{color:#6b6b6b;font-size:12px}
+  .rl-grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  .rl-btn{border:1px solid #cfcfcf;background:#fff;border-radius:6px;padding:5px 10px;font-size:12px}
+  .rl-btn.blue{background:#3584e4;color:#fff;border-color:#3584e4}
+  .rl-live{font-family:"Source Code Pro",monospace;font-size:11.5px}
+  .rl-live .rl-row{padding:7px 12px}
+  .rl-dot{width:8px;height:8px;border-radius:50%;background:#2ec27e;display:inline-block}
+  .rl-tabs{display:flex;gap:6px}
+  .rl-tabs span{padding:4px 10px;border-radius:6px;font-size:12px;background:#ebebeb}
+  .rl-tabs span.on{background:#3584e4;color:#fff}
+</style>
+
+<div class="split">
+  <div class="mockup">
+    <div class="mockup-header">Bağlantılar sekmesi (mevcut liste + kullanım özeti)</div>
+    <div class="mockup-body">
+      <div class="rl-win">
+        <div class="rl-head">Bağlantılar <span style="flex:1"></span><span class="rl-btn">＋ Bağlantı Ekle</span></div>
+        <div class="rl-body">
+          <div class="rl-list">
+            <div class="rl-row">
+              <div class="rl-grow">
+                <div class="t">Ethernet <span class="rl-pill ok">Ana bağlantı</span></div>
+                <div class="s">enp3s0 · Bugün ↓ 3,1 GB ↑ 420 MB</div>
+              </div>
+              <span class="rl-muted">›</span>
+            </div>
+            <div class="rl-row">
+              <div class="rl-grow">
+                <div class="t">VINN <span class="rl-pill warn">Kota %62</span></div>
+                <div class="s">wwan0 · Bu dönem 12,4 / 20 GB</div>
+                <div class="rl-bar" style="margin-top:6px"><i style="width:62%"></i><b style="left:80%"></b></div>
+              </div>
+              <span class="rl-muted">›</span>
+            </div>
+            <div class="rl-row">
+              <div class="rl-grow">
+                <div class="t">Wi-Fi</div>
+                <div class="s">wlp2s0 · Bağlı değil</div>
+              </div>
+              <span class="rl-muted">›</span>
+            </div>
+          </div>
+          <div class="rl-muted">Kota girilmemiş hatlarda yalnız toplam ↓/↑ gösterilir; çubuk ve uyarı yoktur.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="mockup">
+    <div class="mockup-header">VINN ayrıntı sayfası</div>
+    <div class="mockup-body">
+      <div class="rl-win">
+        <div class="rl-head"><span class="back">‹ Bağlantılar</span><span style="flex:1;text-align:center">VINN</span><span class="rl-btn">Düzenle</span></div>
+        <div class="rl-body">
+
+          <div class="rl-card">
+            <div style="display:flex;align-items:baseline;gap:8px">
+              <div class="rl-big">12,4 GB</div><div class="rl-muted">/ 20 GB kullanıldı · yaklaşık</div>
+              <span style="flex:1"></span><span class="rl-btn">Kota ayarla</span>
+            </div>
+            <div class="rl-bar" style="margin:10px 0 6px"><i style="width:62%"></i><b style="left:80%" title="%80 uyarısı"></b></div>
+            <div class="rl-muted">Kalan 7,6 GB · 1 Aralık'ta sıfırlanır · %80'de uyarı, dolunca bildirim</div>
+          </div>
+
+          <div class="rl-grid2">
+            <div class="rl-card">
+              <h4>↓ İndirme (bu dönem)</h4>
+              <div class="rl-big">11,1 GB</div>
+              <div class="rl-muted">RouteLane'in yönlendirdiği: 8,7 GB</div>
+            </div>
+            <div class="rl-card">
+              <h4>↑ Yükleme (bu dönem)</h4>
+              <div class="rl-big">1,3 GB</div>
+              <div class="rl-muted">RouteLane'in yönlendirdiği: 0,9 GB</div>
+            </div>
+          </div>
+
+          <div class="rl-card">
+            <div style="display:flex;align-items:center;gap:8px">
+              <h4 style="margin:0">Günlük kullanım</h4><span style="flex:1"></span>
+              <div class="rl-tabs"><span class="on">Bu dönem</span><span>Son 7 gün</span><span>Canlı hız</span></div>
+            </div>
+            <svg viewBox="0 0 320 110" width="100%" height="120" role="img" aria-label="Günlük kullanım grafiği">
+              <line x1="0" y1="95" x2="320" y2="95" stroke="#d6d6d6"/>
+              <line x1="0" y1="35" x2="320" y2="35" stroke="#f0d2b8" stroke-dasharray="4 3"/>
+              <text x="318" y="31" font-size="8" text-anchor="end" fill="#9a5b00">günlük ort. sınır ≈ 0,67 GB</text>
+              <g fill="#3584e4">
+                <rect x="6" y="70" width="14" height="25" rx="2"/><rect x="26" y="58" width="14" height="37" rx="2"/>
+                <rect x="46" y="76" width="14" height="19" rx="2"/><rect x="66" y="40" width="14" height="55" rx="2"/>
+                <rect x="86" y="62" width="14" height="33" rx="2"/><rect x="106" y="80" width="14" height="15" rx="2"/>
+                <rect x="126" y="50" width="14" height="45" rx="2"/><rect x="146" y="20" width="14" height="75" rx="2" fill="#e5a50a"/>
+                <rect x="166" y="66" width="14" height="29" rx="2"/>
+              </g>
+              <g fill="#99c1f1">
+                <rect x="6" y="86" width="14" height="9" rx="2"/><rect x="26" y="82" width="14" height="13" rx="2"/>
+                <rect x="66" y="78" width="14" height="17" rx="2"/><rect x="146" y="70" width="14" height="25" rx="2"/>
+              </g>
+              <text x="6" y="106" font-size="8" fill="#6b6b6b">1 Kas</text>
+              <text x="146" y="106" font-size="8" fill="#6b6b6b">8 Kas</text>
+              <text x="166" y="106" font-size="8" fill="#6b6b6b">bugün</text>
+            </svg>
+            <div class="rl-muted">Koyu mavi: indirme · açık mavi: yükleme · turuncu: ortalamanın üstündeki gün</div>
+          </div>
+
+          <div class="rl-card">
+            <div style="display:flex;align-items:center;gap:8px">
+              <h4 style="margin:0">Canlı bağlantılar</h4><span class="rl-dot"></span><span class="rl-muted">dinleniyor · ↓ 1,8 MB/s ↑ 120 kB/s</span>
+              <span style="flex:1"></span><span class="rl-btn">Duraklat</span>
+            </div>
+            <div class="rl-list rl-live" style="margin-top:8px">
+              <div class="rl-row"><span>14:32:05</span><span class="rl-grow">chatgpt.com → 104.18.32.47:443 TCP</span><span class="rl-muted">kural: chatgpt.com</span></div>
+              <div class="rl-row"><span>14:32:05</span><span class="rl-grow">chatgpt.com → 172.64.155.209:443 UDP</span><span class="rl-muted">kural: chatgpt.com</span></div>
+              <div class="rl-row"><span>14:31:58</span><span class="rl-grow">Firefox → 151.101.1.140:443 TCP</span><span class="rl-muted">uygulama: Firefox</span></div>
+            </div>
+            <div class="rl-muted" style="margin-top:6px">Yalnız bu ekran açıkken gösterilir, kaydedilmez. Bağlantı başına bayt gösterilmez.</div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
