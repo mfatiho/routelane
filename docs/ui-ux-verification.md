@@ -1,5 +1,9 @@
 # Pratik UI/UX uygulaması ve doğrulama
 
+> **Tarihli kayıt (14 Ekim 2026).** Sonradan güncellenmez. Arayüz o günden beri
+> değişti: Olaylar sayfası, kullanım grafikleri, kota ve site denetleme eklendi.
+> Güncel arayüz: [Kullanım kılavuzu](kullanim-kilavuzu.md).
+
 Tarih: 14 Ekim 2026. Onaylanan tasarım ve plan `docs/superpowers/` altındadır.
 Çalışma main üzerinde, alt ajan veya bağımsız reviewer kullanılmadan yürütüldü.
 Bu kayıt ürünün bütün dağıtımlarda yayına hazır olduğu iddiası değildir.

@@ -1,71 +1,85 @@
 # Genel Bakış ve tepsi menüsü
 
-11 Kasım 2026 — kullanıcının onayladığı ekran ve menü önerilerinin uygulanması.
+Ekranın neden böyle düzenlendiğini anlatan tasarım notu. Kullanım için
+[kullanım kılavuzuna](kullanim-kilavuzu.md) bakın.
 
-## Bilgi hiyerarşisi
+**Son güncelleme:** 25 Aralık 2026
 
-- Üstte tek durum kartı ve kısa ana eylem bulunur. Tam eylem adı ekran okuyucu etiketi ve araç ipucunda korunur.
-- Genel Bakış önce dikkat gerektiren durumları, ardından **uygulanan** kapsamı gösterir. Etkin planda IPv4/IPv6 çıkış özeti de görünür; kayıtlı tercih uygulanmış gibi sunulmaz.
-- Sağlık, kayıtlı kapsam ve ayrıntılı çıkış bilgileri klavyeyle açılabilen **Yönlendirme ayrıntıları** bölümündedir. Yerel durum kanıtı internet erişim garantisi değildir.
-- Kullanıcının sonraki seçimiyle Genel Bakış'tan **Kısayollar**, **Bağlantılar** ve **Son 7 gün veri kullanımı** kartı kaldırıldı. İlgili listeler kendi sekmelerindedir; uygulama/kural ekleme düğmeleri orada korunur.
-- Grafik ve kota ayrıntıları yalnız bağlantının detay penceresindedir. Günlük sütunlar tüketimi, canlı çizgiler indirme/yükleme hızını gösterir. Tarih aralığı ve sayısal tepe miktarı grafiğin altında görünür. Kota dolması trafiğin durdurulduğu anlamına gelmez.
-- Ayrıntılı olay geçmişi **Olaylar** sekmesinde; canlı hız grafikleri bağlantı ayrıntısındadır.
+![Genel Bakış](screenshots/tr/overview.png)
 
-- 24 Aralık 2026: Her bağlantı satırı, o bağlantıya **kaydedilmiş** etkin uygulama ve kuralları “Atanan: …” olarak gösterir; bu, uygulandıkları anlamına gelmez. Yönlendirme kapalıyken bağlantılar “doğrulanamıyor” diye gösterilmez. “İnternet erişimi sınanmadı” notu yalnız Yönlendirme bölümündedir.
+## Genel Bakış
 
-## Verinin anlamı ve sınırları
+Sayfa, önem sırasına göre üç bölümden oluşur:
 
-Kullanım verisi arayüz sayaçlarından gelir: yalnız RouteLane'in yönlendirdiği
-trafik değildir, yaklaşık ölçümdür ve operatör faturasının kanıtı sayılmaz.
-Bağlantılar toplanmaz; aynı arayüzün iki kez sayılması önlenir.
-Kayıtlı bağlantının kimliği **ve arayüz adı** raporla eşleşmelidir.
+| Bölüm | İçerik |
+| --- | --- |
+| **Dikkat gerektirenler** | Yalnız yapılacak bir şey varsa görünür: durdurulan bağlantı, kota, yeni DNS adresi, sistem önceliği |
+| **Yönlendirme** | Durum, kullanılan çıkış, uygulanan kapsam ve açılabilir ayrıntılar |
+| **Bağlantılar** | Her bağlantının durumu, kotası ve ona atanan kurallar |
 
-Grafik daemon'un döndürdüğü geçmişi kullanır. Kota dönemi yeni başlamışsa
-yedi günden az veri olabilir; gösterilen tarih aralığı ve günlük tepe miktarı
-açıkça yazılır. Eksik günler uydurulmaz. Kalan dönem bütçesinden hesaplanan
-günlük tahmin, geçmiş tüketim grafiğine limit çizgisi olarak çizilmez.
-Var olan arka plan sorgulama sıklığı değişmez; Genel Bakış hızlı örnekleme başlatmaz.
+Açma/kapatma düğmesi başlık çubuğundadır ve her sayfada aynı yerdedir.
 
-Yüklenme, geçmiş bulunmaması, arayüzün bağlı olmaması ve verinin alınamaması
-ayrı metinlerle sunulur. Daemon durumu doğrulanamıyorsa eski grafik ve kota
-güncelmiş gibi gösterilmez. Bağlantı seçimi ve grafikler salt okunurdur.
+### İlkeler
 
-## Tepsi menüsü ve güvenlik
+- **Kaydedilen ile uygulanan karışmaz.** "Atanan: …" kaydedilmiş kuralları
+  gösterir; uygulandıkları anlamına gelmez.
+- **Kanıtlanmayan şey söylenmez.** Yalnız yerel yönlendirme denetlenir.
+  İnternet erişiminin sınanmadığı ekranda yazar.
+- **Eski veri güncel gibi gösterilmez.** Durum alınamıyorsa grafik ve kota da
+  güncel sayılmaz. Yükleniyor, veri yok ve alınamadı ayrı metinlerdir.
+- **Ayrıntı kendi yerindedir.** Grafikler bağlantının ayrıntı penceresinde,
+  geçmiş Olaylar sayfasındadır.
 
-Tepsi, özel bir GTK popover çizimi değil, mevcut `ksni`/StatusNotifier yerel
-menüsüdür. Görünümü ve kullanılabilirliği masaüstünün tepsi desteğine bağlıdır.
+### Kullanım verisi
 
-- Doğrulanmış etkinlik durumu, uygulanan kapsam, IPv4/IPv6 çıkışları ve varsa yedek hat uyarısı gösterilir. Yetkilendirme ihtiyacı ayrıca belirtilir.
-- **Etkinleştir / devre dışı bırak** GTK ana eylemine gider; önizleme, gerekli onay ve mevcut yetkilendirme akışını atlamaz. Açık onay penceresi varsa öne getirilir.
-- Eski bir menüden gelen komut GTK tarafında tekrar doğrulanır. Bir `Enable` komutu sonradan `Disable` komutuna dönüştürülmez. Bilinmeyen/meşgul durumlarda yönlendirme işlemi yapılmaz.
-- Sorun varsa **Sorunu görüntüle** Genel Bakış'ı açar. **RouteLane'i aç** mevcut pencereyi öne getirir.
-- **Arayüzden çık** yalnız GUI'yi kapatır; yönlendirmeyi kapatmaz. Bu ayrım menüde açıklanır. Devam eden işlem sırasında menüden çıkış devre dışıdır.
+- Rakamlar ağ arayüzünün sayacından gelir. Yaklaşıktır ve yalnız RouteLane
+  trafiği değildir.
+- Eksik günler uydurulmaz; grafikte tarih aralığı ve en yüksek gün yazar.
+- Kesik çizgi, kalan kotanın kalan günlere bölümüdür.
+- Kota dolması kendi başına trafiği durdurmaz. Bunu yalnız "Kota dolmadan
+  bağlantıyı durdur" ayarı yapar.
 
-GTK nesneleri tepsi iş parçacığına gönderilmez. GTK tarafı sahipli metin/bayrak
-anlık görüntüsü üretir; tepsi işçisi güncellemeleri birleştirip yerel menüyü
-yeniler. Menü güncellemesi GTK iş parçacığını D-Bus üzerinde bekletmez.
-Yeni bağımlılık, IPC şeması, ayrıcalıklı komut veya otomatik yönlendirme değişikliği eklenmedi.
+## Tepsi menüsü
 
-## Kod ve doğrulama
+Yukarıdan aşağıya:
 
-- `src/ui/overview.rs`: özet, dikkat gerektirenler ve katlanabilir yönlendirme ayrıntıları.
-- `src/ui/{lane_detail,usage_widgets}.rs`: grafik, ölçülen tarih/tepe miktarı ve kota.
-- `src/ui/tray.rs`: GTK içermeyen sunum modeli ve yerel menü.
-- `src/ui/window.rs`: güvenli eylem aktarımı, durum yayını ve GTK smoke kontrolleri.
-- `src/ui/{shell,i18n}.rs`: kompakt durum kartı, erişilebilir eylem adları, TR/EN metinler.
+1. Durum; seçilince Genel Bakış açılır.
+2. Kullanılan çıkış ve varsa uyarılar.
+3. Sorun varsa **Sorunu görüntüle**.
+4. **Etkinleştir** veya **Devre dışı bırak**.
+5. Bağlantılar: rolü, kullanımda olup olmadığı, kotası. Dörtten fazlaysa alt
+   menüye girer.
+6. **Site denetle…** ve **Kural ekle…**
+7. **RouteLane'i aç** ve **Arayüzden çık**.
 
-Kontroller: köksüz testler, her iki özellik setinde Clippy, rustfmt, release
-derlemesi ve özel D-Bus/Broadway oturumunda GTK smoke. Smoke; TR/EN,
-420 piksel görünüm, mevcut büyük yazı kontrolü, bağlantı/kota seçimi,
-yüklenme/boş/bilinmeyen durumlar ve tepsiden önizleme/onay korumasını kapsar.
-Güncel sonuçlar `docs/handoff.md` dosyasındadır.
+Simgenin üç hâli vardır: açık, kapalı, sorun var.
 
-İzole test verisiyle ekran görüntüleri:
-[TR](screenshots/overview-tray/overview-tr.png),
-[EN](screenshots/overview-tray/overview-en.png),
-[dar TR](screenshots/overview-tray/overview-narrow-tr.png),
-[dar EN](screenshots/overview-tray/overview-narrow-en.png).
+### Güvenlik kararları
 
-Bu UI değişikliği için host yönlendirmesi, kurulu paket/servisler veya kernel
-değiştirilmedi. Gerçek GNOME tepsi uzantısı, yardımcı programın etkileşimli
-Polkit penceresi ve canlı trafik bu testlerle yeniden doğrulanmış sayılmaz.
+- Tepsiden açmak, penceredeki önizleme ve onayın aynısından geçer.
+- Eski bir menüden gelen komut yeniden doğrulanır. "Etkinleştir" komutu sonradan
+  "Devre dışı bırak"a dönüşmez.
+- Durum bilinmiyorken veya bir işlem sürerken yönlendirme değiştirilmez.
+- **Arayüzden çık** yönlendirmeyi kapatmaz; menü bunu açıkça yazar.
+- Açık bir pencerenin üstüne ikinci pencere açılmaz.
+
+Menü, masaüstünün kendi tepsi desteğiyle (StatusNotifier) çizilir. Görünümü
+masaüstüne göre değişir.
+
+## Kod
+
+| Dosya | Görev |
+| --- | --- |
+| `src/ui/overview.rs` | Genel Bakış |
+| `src/ui/charts.rs`, `usage_widgets.rs`, `lane_detail.rs` | Grafikler, kota, bağlantı ayrıntısı |
+| `src/ui/tray.rs` | Tepsi menüsü; GTK kullanmaz |
+| `src/ui/window.rs`, `shell.rs` | Pencere, başlık çubuğu, eylemler |
+| `src/ui/i18n.rs` | Türkçe ve İngilizce metinler |
+
+## Doğrulama
+
+`scripts/run-gtk-smoke.sh` gerçek pencereyi özel bir oturumda açar; iki dili, dar
+pencereyi, büyük yazıyı ve tepsiden açma onayını denetler. Belgelerdeki ekran
+görüntüleri bu testin örnek verisidir.
+
+**NOT VERIFIED:** gerçek bir masaüstü panelinde tepsi menüsü ve ekran okuyucu.

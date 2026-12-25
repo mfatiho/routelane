@@ -1,5 +1,10 @@
 # Seçici yönlendirme — doğrulama kaydı
 
+> **Tarihli kayıt (10–11 Kasım 2026).** Özet: Ubuntu 24.04 x86_64 üzerinde
+> geçti. Diğer sistemler denenmedi. Daha yeni denemeler
+> [handoff](handoff.md) belgesindedir; güncel durum:
+> [Release status](development.md#release-status).
+
 Bu belge planın (`docs/superpowers/plans/2026-10-22-selective-routing.md`)
 Task 9 gerçek kernel ve Task 10 system-bus kanıtını tutar. Her satır ya **PASS** (komut, ortam ve
 gözlenen çıktı ile), ya **NOT VERIFIED** (altyapı yok ya da çalıştırılmadı)

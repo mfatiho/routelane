@@ -1,5 +1,11 @@
 # RouteLane güvenilirlik denetimi
 
+> **Tarihli kayıt (13 Ekim 2026).** Sonradan güncellenmez. O günden beri kural
+> adresleri 60 saniyede bir denetleniyor, isteğe bağlı otomatik adres ekleme
+> geldi ve kök testleri tek kullanımlık sanal makinelerde çalıştı. Kök
+> testlerini kendi bilgisayarınızda çalıştırmayın. Güncel durum:
+> [Release status](development.md#release-status).
+
 Tarih: 13 Ekim 2026. Bu rapor kaynak kodu ve yerel doğrulama sonuçlarını kapsar;
 kurulu uygulamanın, gerçek trafiğin veya tüm desteklenen dağıtımların sorunsuz
 çalıştığı anlamına gelmez.

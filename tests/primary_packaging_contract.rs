@@ -138,36 +138,132 @@ fn unit_values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
 }
 
 #[test]
-fn readme_documents_selective_scope_and_protocol_versions() {
-    let readme = read("README.md");
-    for fact in [
-        "--acknowledge-routing-impact",
-        "PreserveSystem",
-        "UsePrimary",
-        "DAEMON_HELPER_PROTOCOL_MISMATCH",
-        "IPC_UNSUPPORTED_PROTOCOL_VERSION",
-        "DAEMON_LEGACY_CLEANUP_REQUIRED",
-        "DAEMON_PREVIEW_UNAVAILABLE",
-        "docs/selective-routing-verification.md",
-        "schema version 4",
-        "IPC protocol 5",
-        "runtime protocol 3",
-        "helper journal version 3",
-        "exit code 6",
-        "Ubuntu 22.04/24.04/26.04",
-        "Debian 12/13",
-        "Fedora 43/44",
-        "usage-settings.json",
-        "events-v1.jsonl",
-        "Unless you turn on the stop below, that is all it does",
-        "is off by default\nand is disclosed and authorized once",
-        "saved as schema version 4",
+fn documents_state_selective_scope_and_protocol_versions() {
+    // Line breaks in the text are not part of a fact.
+    let document = |path: &str| read(path).split_whitespace().collect::<Vec<_>>().join(" ");
+    for (path, facts) in [
+        (
+            "docs/cli.md",
+            &[
+                "--acknowledge-routing-impact",
+                "PreserveSystem",
+                "UsePrimary",
+                "DAEMON_PREVIEW_UNAVAILABLE",
+                "exit code 6",
+                "saved as schema version 4",
+            ][..],
+        ),
+        (
+            "docs/architecture.md",
+            &[
+                "PreserveSystem",
+                "UsePrimary",
+                "DAEMON_HELPER_PROTOCOL_MISMATCH",
+                "IPC_UNSUPPORTED_PROTOCOL_VERSION",
+                "DAEMON_LEGACY_CLEANUP_REQUIRED",
+                "schema version 4",
+                "IPC protocol 5",
+                "runtime protocol 3",
+                "helper journal version 3",
+            ],
+        ),
+        (
+            "docs/development.md",
+            &[
+                "selective-routing-verification.md",
+                "NOT VERIFIED",
+                "Ubuntu 22.04/24.04/26.04",
+                "Debian 12/13",
+                "Fedora 43/44",
+            ],
+        ),
+        (
+            "docs/user-guide.md",
+            &[
+                "usage-settings.json",
+                "events-v1.jsonl",
+                "Unless you also turn on the stop below, RouteLane only warns you",
+                "is off by default and you approve it once",
+            ],
+        ),
+        (
+            "docs/kullanim-kilavuzu.md",
+            &[
+                "usage-settings.json",
+                "events-v1.jsonl",
+                "Aşağıdaki durdurma ayarını açmadıkça RouteLane yalnız uyarır",
+                "Kapalı gelir ve bir kez onaylanır",
+            ],
+        ),
     ] {
-        assert!(readme.contains(fact), "README must document {fact}");
+        let text = document(path);
+        for fact in facts {
+            assert!(text.contains(fact), "{path} must document {fact}");
+        }
     }
     assert_eq!(IPC_PROTOCOL_VERSION, 5);
     assert_eq!(RUNTIME_PROTOCOL_VERSION, 3);
     assert_eq!(routelane::config::CURRENT_SCHEMA_VERSION, 4);
+}
+
+/// Every relative link and image in the reader-facing documents exists, and so
+/// does every heading they point to.
+#[test]
+fn document_links_resolve() {
+    let anchors = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| line.starts_with('#'))
+            .map(|line| {
+                line.trim_start_matches('#')
+                    .trim()
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+                    .map(|c| if c == ' ' { '-' } else { c })
+                    .collect()
+            })
+            .collect()
+    };
+    let mut checked = 0;
+    for path in [
+        "README.md",
+        "README.tr.md",
+        "docs/README.md",
+        "docs/user-guide.md",
+        "docs/kullanim-kilavuzu.md",
+        "docs/cli.md",
+        "docs/architecture.md",
+        "docs/development.md",
+        "docs/overview-and-tray.md",
+        "docs/system-primary.md",
+    ] {
+        let text = read(path);
+        let folder = std::path::Path::new(path).parent().unwrap();
+        for target in text
+            .split("](")
+            .skip(1)
+            .filter_map(|rest| rest.split(')').next())
+            .filter(|target| !target.starts_with("http"))
+        {
+            let (file, anchor) = target.split_once('#').unwrap_or((target, ""));
+            let file = if file.is_empty() {
+                path.into()
+            } else {
+                folder.join(file)
+            };
+            let full = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(&file);
+            assert!(full.exists(), "{path} links to missing {target}");
+            if !anchor.is_empty() {
+                let headings = anchors(&std::fs::read_to_string(&full).unwrap());
+                assert!(
+                    headings.iter().any(|heading| heading == anchor),
+                    "{path} links to missing heading {target}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 60, "only {checked} links were found");
 }
 
 #[test]

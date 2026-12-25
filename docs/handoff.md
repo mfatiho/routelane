@@ -2,7 +2,17 @@
 
 Güncelleme: 25 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
-## En son kayıt — kota dolmadan bağlantıyı durdurma (25 Aralık 2026)
+## En son kayıt — belgelerin yenilenmesi (25 Aralık 2026)
+
+Yalnız belgeler ve belge sözleşmesi testi değişti; ürün kodu 0.1.4 ile aynı.
+
+- **Yeni düzen:** `README.md` ve `README.tr.md` kısa giriş; `docs/user-guide.md` ve `docs/kullanim-kilavuzu.md` kullanım; `docs/cli.md` komut satırı ve yapılandırma; `docs/architecture.md` sınırlar ve sürümler; `docs/development.md` derleme, test, yayın durumu; `docs/README.md` dizin.
+- **Eskiyenler düzeltildi:** Genel Bakış/tepsi ve sistem ana bağlantısı belgeleri bugünkü ekrana göre yazıldı. Dört eski doğrulama kaydına tarih ve özet eklendi, içerikleri değişmedi. `CLAUDE.md` içindeki eski IPC sürümü ve DNS bilgisi düzeltildi.
+- **Ekran görüntüleri:** `docs/screenshots/{en,tr}/`; GTK testinin 25 Aralık'taki örnek verisi. 11 Kasım'ın görüntüleri kaldırıldı (git geçmişinde).
+- **Kural:** Ekran metni veya davranış değişince iki kılavuz birlikte güncellenir. `tests/primary_packaging_contract.rs` belgelerde bulunması gereken bilgileri denetler.
+- **Sonraki adım:** Kullanıcının 0.1.4'ü gerçek VINN ile denemesi. Önerilen sıradaki özellik: kablo takılıyken internet kesintisini algılama; kullanıcı kararı ve tasarımı bekliyor.
+
+## Önceki kayıt — kota dolmadan bağlantıyı durdurma (25 Aralık 2026)
 
 Tasarım: `docs/superpowers/specs/2026-12-25-quota-stop-design.md` (1. yaklaşımı kullanıcı onayladı); plan: `docs/superpowers/plans/2026-12-25-quota-stop.md`.
 
@@ -168,7 +178,7 @@ Aşağıdaki "Etkin profil ve yönlendirme düzeltmeleri" bölümünün üstüne
 - **Yerel doğrulama:** 658 test geçti, 4 atlandı. Ayrıca izole GTK ve özel D-Bus NetworkManager testleri geçti. Biçim, iki özellik kümesinde Clippy ve root entegrasyon testi derlemesi temiz. Ayrıcalıklı testler çalıştırılmadı.
 - **Açık doğrulama:** Tek kullanımlık, izinli VM'de gerçek Polkit onayı sırasında ağ değişimi, Ethernet/VINN geçişi, yerel ağa erişim ve etkin UDP akışını sınayın. Geçiş koruması yönetilen akışları kısa süreli kesebilir; güvenlik kapsamı gevşetilmedi. Ana makinede test için global nftables/conntrack temizliği yapmayın.
 
-## En son kayıt — arayüz incelemesinin kalan işleri (12 Kasım 2026)
+## Önceki kayıt — arayüz incelemesinin kalan işleri (12 Kasım 2026)
 
 - Kullanıcı `/sous-chef:fire` ile "önerdiğin şekilde bütün düzeltmeleri yap" dedi; iki Codex bileti, baş aşçı satır satır inceleme ve yerel doğrulama:
   - `3517e2b` tasarımı koruyan düzeltmeler: onaylarda başlık, geri alınabilir işlemler `suggested-action` (yönlendirme etkinleştirme, uygulama taşıma, kapsam/ana bağlantı, dil yeniden başlatma), silme/temizleme/artık kurtarma/sistem ana hattı `destructive-action`; `AdwStatusPage` boş durumlar; olaylarda teknik kod "Teknik ayrıntılar" altında; bağlantı yokken düzenleyicide not; kota çubuğu ve grafik renkleri temadan; ayrıntı penceresinde başlık çubuğu. Form hata satırına baştan bir satırlık yer ayrıldı (açık pencere daha büyük minimuma güvenilir biçimde büyümüyor).
@@ -177,14 +187,14 @@ Aşağıdaki "Etkin profil ve yönlendirme düzeltmeleri" bölümünün üstüne
 - Doğrulama (`dab152b`): rootless 637 passed, 0 failed; GTK smoke açık/koyu/560×600/120 DPI, TR/EN, ekran görüntüleri incelendi; fmt, clippy iki özellik seti temiz. Gerçek GNOME oturumunda ekran okuyucu, yüksek kontrast ve gerçek pencere yöneticisinde form büyümesi NOT VERIFIED. Push yapılmadı.
 - Rapor (özel): https://claude.ai/artifact/16LVRKQqvuXfu1Zjhm7L58
 
-## En son kayıt — duyarlı düzen ve sabit liste başlıkları (12 Kasım 2026)
+## Önceki kayıt — duyarlı düzen ve sabit liste başlıkları (12 Kasım 2026)
 
 - Kullanıcı Genel Bakış'ı onayladı (Bağlantılar grubu kalıyor), Tercihler'in kapanma düzeltmesinin canlıda çalıştığını doğruladı ve tasarıma en az dokunan duyarlı düzen ile Kurallar/Uygulamalar'da sabit başlık istedi.
 - `761cdf4`: sekmeler `AdwSqueezer` ile darda yalnız ikon; Kurallar/Uygulamalar'da Ekle + arama sabit, liste kendi kaydırıcısında (`list-scroll`; `ListViewState` buna bağlı); Bağlantılar'da 7 günlük yazı kırılıyor (360 px'e sığıyor); formlarda hata, İptal ve Kaydet altta sabit. Bağlantılar sayfası bütün olarak kaymaya devam ediyor.
 - Doğrulama: rootless 631 passed, 0 failed; GTK smoke açık/koyu/560×600/120 DPI, TR/EN; yeni smoke kontrolleri RED→GREEN. Broadway açık pencereyi 360 px'e küçültemiyor; 360 px ölçülen minimumlarla ve 420 px taze pencereyle kanıtlandı.
 - Kalan isteğe bağlı işler (raporda): üst durum kartı, ana menü, ayrıntı penceresi başlık çubuğu, onay renkleri, yazım, boş durumlar, Bağlantılar satır menüsü, Olaylar teknik kodu, boş bağlantı seçimi, grafik renkleri. Push yapılmadı.
 
-## En son kayıt — GNOME HIG arayüz incelemesi, aşama 1: Genel Bakış (11 Kasım 2026)
+## Önceki kayıt — GNOME HIG arayüz incelemesi, aşama 1: Genel Bakış (11 Kasım 2026)
 
 - Kullanıcı bir UI/UX inceleme briefi verdi; rapor ve üç tasarım yaklaşımı: https://claude.ai/artifact/16LVRKQqvuXfu1Zjhm7L58 (özel). Kullanıcı **A: yerel Adwaita** yaklaşımını seçti.
 - `76594b4` Tercihler penceresi ikinci açılıştan sonra X ile kapanmıyordu (yok edilmiş pencere yeniden gösteriliyordu); `hide_on_close`.
@@ -262,7 +272,7 @@ UI işi için tekrar tasarım/Task 3 başlatma. Yeni bir hata raporunda `systema
 
 İlk komut: `rtk git status --short --branch`; ardından `rtk proxy sed -n '1,100p' docs/handoff.md` ve `rtk proxy sed -n '1,160p' docs/overview-and-tray.md`. Kullanıcı isterse push/paketleme/kurulum ayrı adımdır. Host paket/servis/ağ ve mevcut kullanıcı lab VM'leri bu işte değişmeden kalmalı; açık UsePrimary UDP hipotezi ayrı yetki ve kanıt gerektirir.
 
-## En son kayıt — korumalı geri alma, strict-RPF ve yeni arayüz (11 Kasım 2026)
+## Önceki kayıt — korumalı geri alma, strict-RPF ve yeni arayüz (11 Kasım 2026)
 
 - Denetim planı Görev 9–10, kullanıcının onayladığı tek kullanımlık VM `routelane-test-u2404-20261111` (Ubuntu 24.04 x86_64) ile tamamlandı; VM iş sonunda silindi. Defter: `.superpowers/sdd/2026-11-10-audit-fixes/progress.md`.
 - Görev 9 (E5) `9950eac`: geri alma önce yalnız korumadan oluşan belgeyle tabloyu atomik değiştirir, sonra kuralları/rotaları kurar, en son sahipli kural setini geri yükler. Çökme için `RestoreGuard` evresi (parmak izi journal'daki aktif plandan hesaplanır; journal 3 değişmedi). Gerçek kernel: eski kodla RED (`managed destination escaped … 10.10.2.2`), yeni kodla PASS.
@@ -277,7 +287,7 @@ UI işi için tekrar tasarım/Task 3 başlatma. Yeni bir hata raporunda `systema
 
 Kullanıcı kararı: `UsePrimary` korumasının kurulu sahipli akışlara davranışı (yeni VM onayıyla sayaçlı kanıt, sonra tasarım). Ardından kullanım Plan 2 için `writing-plans`. Push/CI, MSRV 1.89 ve `uuid` sabitlemesi hâlâ kullanıcıda.
 
-## En son kayıt — inceleme bulguları düzeltmeleri (10 Kasım 2026)
+## Önceki kayıt — inceleme bulguları düzeltmeleri (10 Kasım 2026)
 
 - 10 Kasım proje incelemesinin 5 hatası (H1–H5) ve 11 eksiği (E1–E11) `docs/superpowers/plans/2026-11-10-audit-fixes.md` (`4e41925`) planına alındı; kullanıcı `/sous-chef:fire` ile yürüttü (Codex biletleri, baş aşçı satır satır inceleme ve yerel doğrulama). Defter: `.superpowers/sdd/2026-11-10-audit-fixes/progress.md`.
 - Kapananlar:
@@ -300,7 +310,7 @@ Kullanıcı kararı: `UsePrimary` korumasının kurulu sahipli akışlara davran
 
 VM onayı gelirse Görev 9–10; gelmezse kullanım Plan 2 için `writing-plans`.
 
-## En son kayıt — veri kullanımı, kota ve olay geçmişi Plan 1/3 (10 Kasım 2026)
+## Önceki kayıt — veri kullanımı, kota ve olay geçmişi Plan 1/3 (10 Kasım 2026)
 
 - Onaylı tasarım (`docs/superpowers/specs/2026-11-09-usage-and-events-design.md`) üç plana bölündü. Plan 1 (`docs/superpowers/plans/2026-11-10-usage-quota-events.md`, `c8afed1`) tamamlandı; kullanıcı `/sous-chef:fire` ile yürüttü: görevler Codex'e aşamalı biletlerle verildi, her aşama baş aşçı tarafından satır satır incelendi, testler/GTK smoke yerelde koşuldu, commit'ler baş aşçının. Karar defteri: `.superpowers/sdd/2026-11-10-usage-quota-events/progress.md` (yerel).
   - `7d753c5` Task 1–3: `routelane::usage` takvim, kota ayarı, sysfs sayaç, kullanım deposu (yeniden başlatma/reboot güvenli delta, düzeltme, dönemde bir eşik), 30 gün/5.000 olay deposu.
@@ -317,7 +327,7 @@ VM onayı gelirse Görev 9–10; gelmezse kullanım Plan 2 için `writing-plans`
 
 Plan 2 (B: RouteLane'in yönlendirdiği adlı sayaçlar, grant sahibine açık helper sayaç metodu, yükseltme şartı) için `writing-plans`; ardından Plan 3 (canlı bağlantılar, NFLOG, resolved ad eşlemesi). İkisi de helper/nft değiştirir; kernel kanıtı için yeniden onaylı tek kullanımlık VM gerekir.
 
-## En son kayıt — seçici yönlendirme Task 9–10 (10 Kasım 2026)
+## Önceki kayıt — seçici yönlendirme Task 9–10 (10 Kasım 2026)
 
 - Kullanıcı açık onayıyla tek kullanımlık VM `routelane-test-u2404-20261109` (Ubuntu 24.04.5, 6.8.0-147) oluşturuldu; root testleri ve paket kurulumu yalnız onun içinde. Diğer Multipass VM'lerine, host ağına ve kurulu pakete dokunulmadı.
 - `e9bb59b` Task 9: `tests/root/selective_routing.rs` + harness'e hat olmayan lab köprüsü (`10.65.201.0/24`, `fd00:65::/64`); 5 gerçek trafik senaryosu PASS, `UsePrimary` taban RED 5/5 gerçek assertion'da; tam root suite 25/25 standart ve strict RPF (bir strict koşuda mevcut bir senaryoda tek prob fazlası → aralıklı, çözülmedi). Kanıt: `docs/selective-routing-verification.md`.
@@ -330,7 +340,7 @@ Plan 2 (B: RouteLane'in yönlendirdiği adlı sayaçlar, grant sahibine açık h
 
 Son bütün-dal incelemesi (öz-inceleme; istenirse sous-chef:taste ile çapraz model), ardından onaylı kullanım/olay tasarımının (`docs/superpowers/specs/2026-11-09-usage-and-events-design.md`) uygulama planı (`writing-plans`).
 
-## En son kayıt — seçici yönlendirme Task 3–8 tamamlandı (9 Kasım 2026)
+## Önceki kayıt — seçici yönlendirme Task 3–8 tamamlandı (9 Kasım 2026)
 
 - Plan `docs/superpowers/plans/2026-10-22-selective-routing.md` main üzerinde inline (alt ajan/worktree yok) yürütülüyor; ayrıntılı karar defteri `.superpowers/sdd/2026-10-22-selective-routing/progress.md` (yerel). Task 1–8 tamam, ledger'da `Task N: complete` satırları var:
   - `7a7c636` Task 3: journal V3, cleanup-only V2; boş V2 journal canlı kaynakları sahiplenmez.
@@ -347,7 +357,7 @@ Son bütün-dal incelemesi (öz-inceleme; istenirse sous-chef:taste ile çapraz 
 
 Task 9 (gerçek kernel/lab/yükseltme kabulü) yeni bir `routelane-test-*` tek kullanımlık VM gerektirir; **kullanıcının açık onayı olmadan VM oluşturma**. Onay gelirse `tests/root/selective_routing.rs` + `docs/selective-routing-verification.md`; gelmezse compile-only + NOT VERIFIED kaydı. Ardından Task 10 (README, paket contract, `.deb` içerik kontrolü, handoff) ve son bütün-dal incelemesi. Sonra onaylı kullanım/olay tasarımının (`docs/superpowers/specs/2026-11-09-usage-and-events-design.md`) uygulama planı.
 
-## En son kayıt — seçici yönlendirme uygulama planı (22 Ekim 2026)
+## Önceki kayıt — seçici yönlendirme uygulama planı (22 Ekim 2026)
 
 - Kullanıcı son “Devam et” ile yazılı seçici yönlendirme tasarımını onayladı. `writing-plans` kullanılarak `docs/superpowers/plans/2026-10-22-selective-routing.md` yazıldı; tasarımın durum satırı onaylandı olarak güncellendi. Yalnız bu iki belge `d09124d` (`docs(routing): plan selective routing implementation`) commit'ine alındı. Önceki tasarım commit'i `8e96baf` korunuyor.
 - **Plan kullanıcı incelemesini bekliyor; Task 1 dahil hiçbir uygulama görevi başlamadı.** Kullanıcının bir sonraki onayı planı kapsıyorsa Task 1'den başlanabilir; yeniden tasarım/plan döngüsü başlatma. Korunan yürütme seçimi main/inline, alt ajan ve yeni worktree yoktur.
@@ -359,7 +369,7 @@ Task 9 (gerçek kernel/lab/yükseltme kabulü) yeni bir `routelane-test-*` tek k
 
 `rtk git status --short --branch` ve `rtk proxy sed -n '1,280p' docs/superpowers/plans/2026-10-22-selective-routing.md` ile başla. Plan onayından sonra `executing-plans`, `test-driven-development` ve gerektiğinde `implement`; önce tam başlangıç test koşusu ve dirty baseline ayrımı, sonra frozen kanıt/Task 1. Sonuçlar için `verification-before-completion`, kalıcı kayıt için `handoff`. Plan yürütme onayı canlı RouteLane'i kapatma/yeniden açma, host kurulumu veya mevcut lab kuralını düzenleme izni değildir.
 
-## En son kayıt — seçici yönlendirme tasarımı (22 Ekim 2026)
+## Önceki kayıt — seçici yönlendirme tasarımı (22 Ekim 2026)
 
 - Kullanıcı eşleşmeyen trafiğin OS davranışını korumasını istedi ve açıklanan hedefe “devam et” dedi. Bu, 14 Ekim'deki tüm eşleşmeyen internet trafiğini ana hatta taşıma varsayılanını değiştirir; önceki özellik ayrı opt-in olarak korunacak.
 - Mimari tasarım becerisi kullanıldı. Yazılı tasarım: `docs/superpowers/specs/2026-10-22-selective-routing-design.md`; yalnız bu belge commit edildi: `8e96baf` (`docs(routing): define selective routing and system preservation`). **Yazılı tasarım kullanıcı incelemesini bekliyor; uygulama planı ve ürün uygulaması henüz yok.** Genel “devam et” onayını henüz var olmayan planın onayı sayma.
@@ -372,7 +382,7 @@ Task 9 (gerçek kernel/lab/yükseltme kabulü) yeni bir `routelane-test-*` tek k
 
 Önce `rtk proxy sed -n '1,180p' docs/superpowers/specs/2026-10-22-selective-routing-design.md` ve `rtk git status --short --branch`. Yazılı tasarım için kullanıcı yanıtını al; onaydan sonra `writing-plans` ile ayrı uygulama planını yaz ve yürütme öncesi plan onayını tamamla. Ardından `test-driven-development` / `implement`, en sonda `verification-before-completion`; devir kaydı `handoff` ile yine bu dosyaya. Canlı lab için RouteLane'i devre dışı bırakma/manuel RPDB istisnası ayrıca konuşuldu fakat kullanıcı bu host mutasyonu seçeneklerinden birini onaylamadı.
 
-## En son kayıt — kapatma sonrası nesil uyuşmazlığı (22 Ekim 2026)
+## Önceki kayıt — kapatma sonrası nesil uyuşmazlığı (22 Ekim 2026)
 
 - Kullanıcı `ActivateRuntime: runtime activation expected generation 2 but 0 is applied` hatasını bildirdi ve dar düzeltmeyi onayladı. Salt okunur gözlemde daemon generation=2/applied_profile=null, helper plan=null/runtime generation=0/Inactive ve RouteLane nft tablosu yoktu.
 - Neden: `DaemonService::deactivate` başarılı cleanup sonrasında planı siliyor ama `state.generation` değerini koruyordu. Artık yalnız cleanup başarılı olduktan sonra nesil 0 olur; başarısız cleanup uygulanmış nesli ve planı korur. Helper'ın generation/CAS, Polkit ve sahiplik kontrolleri değiştirilmedi; otomatik hata tekrar denemesi eklenmedi.
@@ -393,7 +403,7 @@ Multipass yerel köprü trafiğini lane yönlendirmesinden koruma işi daha önc
 
 Yerel köprü sorunu için `systematic-debugging`, `test-driven-development`; tamamlanma kanıtı için `verification-before-completion`; sonraki kalıcı devir kaydı için `handoff`. Kullanıcının repo içindeki kalıcı kayıt tercihi `/tmp` varsayımından üstündür.
 
-## En son kayıt — CIDR ve mükerrer kurallar (22 Ekim 2026)
+## Önceki kayıt — CIDR ve mükerrer kurallar (22 Ekim 2026)
 
 - Kullanıcı `10.65.201.0/24` girişi ve uygulama/kernel tarafında mükerrer kayıtların engellenmesini istedi; kaynak + normalize hedef + eylem/lane tanımını onayladı. Ticari analiz talebinin yerine bu uygulama işi geçti.
 - Başlangıç: temiz `main`, HEAD `ae518c8` (`add handoff.md`), origin ile aynı. Bu turdaki değişiklikler commit edilmedi; alt ajan/worktree kullanılmadı. AGENTS.md değiştirilmedi. Bu dosya artık Git takibinde; aşağıdaki eski ignore uyarısı tarihsel.
@@ -421,7 +431,7 @@ rtk cargo test --bin routelane ui::desktop_catalog::tests::sandbox_launcher_is_n
 
 Bu yeni davranışın kernel kabulü gerekirse yalnız yetkilendirilmiş disposable VM'de çalıştır; canlı host üzerinde genel kural temizliği yapma. Geçmiş failover doğrulaması için `docs/primary-failover-verification.md` geçerli kaynak olmaya devam ediyor.
 
-## En son kayıt — hafıza güncellemesi (15 Ekim 2026)
+## Önceki kayıt — hafıza güncellemesi (15 Ekim 2026)
 
 - Kullanıcının son isteği son yapılanların hatırlanmasıdır; bu turda yalnız bu belge güncellendi. Yeni kod, paket kurulumu, VM işlemi veya canlı ağ değişikliği yapılmadı.
 - Başlangıç HEAD'i `6d0bf080a50c9823a335557127835d0c8b489d35` (`add AGENTS, CLAUDE`). `rtk git status --short --branch` çıktısında `main...origin/main` ve temiz çalışma ağacı görüldü. Aşağıdaki oturum 3'teki kirli baseline bilgisi artık güncel değildir: kalan değişiklikler bu commit'e alınmış.

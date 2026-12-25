@@ -1,101 +1,82 @@
-# Uygulamadan sistem ana hattı yönetimi
+# Sistemin ana bağlantısı
 
-11 Kasım 2026. Kullanıcı, terminalden yapılan Ethernet önceliği düzeltmesinin
-ürün üzerinden uygulanmasını istedi ve önerilen birinci yaklaşım için “Uygula”
-dedi. Bu özellik o isteği karşılar; seçici yönlendirmeyi genişletmez.
+"Sistemde ana bağlantı yap" işleminin ne yaptığını, neyi değiştirmediğini ve
+nasıl geri alındığını anlatır.
 
-## Problem ve karar
+**Son güncelleme:** 25 Aralık 2026
 
-`PreserveSystem` eşleşmeyen trafiği sistemin kendi yönlendirmesine bırakır.
-RouteLane ana bağlantısının Ethernet seçilmesi, OS varsayılanının Ethernet
-olduğu anlamına gelmez. VINN daha düşük metrikliyse başka alt ağdaki intranet
-hedefleri de VINN'e gider. Sadece internet veya aynı segmentteki gateway'e ping
-atmak bu hatayı dışlamaz.
+## Neden var?
 
-**Seçilen çözüm:** Bağlantılar ekranında ayrı **Sistem ana hattı yap** işlemi.
-Kullanıcıya gerçek sistem çıkışı ve seçilmiş bağlantı birlikte gösterilir.
-Fark varsa Genel Bakış'ın dikkat alanı ve tepsi menüsü uyarı verir.
-Durum, görünür pencere açıkken on saniyelik salt okunur kontrollerle yenilenir.
-Yönlendirme aktivasyonu bu ayarı kendiliğinden yapmaz. `UsePrimary` moduna
-sessiz geçilmez; özel ağlar için tahmini geniş prefix istisnaları eklenmez.
+Varsayılan kapsamda (`PreserveSystem`), hiçbir kurala uymayan trafiğin yolunu
+işletim sistemi seçer. RouteLane'de Ethernet'i ana bağlantı yapmanız, sistemin
+de Ethernet'i kullandığı anlamına gelmez. Örneğin USB modemin önceliği daha
+yüksekse şirket içi adresler de modeme gidebilir.
 
-## Onay ve kapsam
+RouteLane bu farkı Genel Bakış'ta ve tepside gösterir. Düzeltmek ayrı bir
+işlemdir ve onayınızı ister. Yönlendirmeyi etkinleştirmek bunu kendiliğinden
+yapmaz.
 
-1. Kullanıcı belirli bir ana bağlantı seçer; **Sistem varsayılanını izle**
-   seçeneğinde sistem ayarı değiştirilmez.
-2. Bağlantının etkinliği, adres/rota kanıtı, UUID, fiziksel kimlik, ayarlar ve
-   sürümler gözlenir. Bağlantı kapalıysa açılmaz; kullanıcıya neden açıklanır.
-3. **Sistem ana hattı yap** mevcut/yeni IPv4 metriğini, kalıcılığı, diğer trafik
-   üzerindeki etkiyi ve oturumların yeniden bağlanabileceğini açıklar.
-   İptal varsayılandır; Escape/kapatma yan etkisizdir. Çift onay tek işlem üretir.
-4. NetworkManager kendi Polkit yetkilendirmesini yapar. Şifre alınmaz/saklanmaz;
-   shell, `sudo`, ayrıcalıklı RouteLane helper komutu veya genel ağ yetkisi eklenmez.
-5. Yalnız onaylanan aktif profilin `ipv4.route-metric` alanı değiştirilir.
-   Diğer profiller, DNS/IPv6, bağlantı aç/kapat ve otomatik bağlanma ayarları korunur.
+## Nasıl kullanılır?
 
-Öneri, diğer gözlenen main-table varsayılanlarından küçük ve en fazla 50 olan
-metriktir. Başka çıkışın metriği sıfırsa otomatik çözüm reddedilir. VPN/yabancı
-policy routing, eşit/karmaşık varsayılanlar, özel route-table/never-default veya
-açık statik default durumunda zorlayıcı bir fallback yoktur.
+1. **Bağlantılar** sayfasında belirli bir **Ana bağlantı** seçin. "Sistem
+   varsayılanı" seçiliyken değişiklik yapılmaz.
+2. Sayfanın altında **Sistemde ana bağlantı yap**'ı seçin.
+3. Eski ve yeni önceliği okuyup onaylayın. Sistem parolanızı isteyebilir.
 
-Değişiklik RouteLane kapatıldıktan sonra da sürer. Sonradan yönetici/başka araç
-önceliği değiştirirse RouteLane onunla yarışmaz; durumu gösterir. Kesilmiş bir
-bağlantıyı otomatik açma, internet kesintisini eksiksiz algılama veya bütün
-intranet servislerinin erişilebilirliğini garanti etme iddiası yoktur.
+Geri dönmek için aynı yerde **Önceki önceliği geri al**'ı seçin.
 
-## Güvenlik ve geri alma
+## Ne değişir, ne değişmez?
 
-- Profil ve cihazın D-Bus yolları ile NetworkManager'ın benzersiz bus sahibi
-  onaya bağlanır. Arada profil değişirse yeni nesneye yönlenilmez.
-- Kaydedilmiş ayar ve etkin ayar ayrı tutulur. `Update2` profil sürümüyle,
-  `Reapply` etkin sürümle eşzamanlı değişiklikleri reddeder.
-- `Reapply` dışarıdan eklenmiş IP/rotaları koruma bayrağıyla çağrılır; bağlantı
-  kesilmez. İlgisiz ayarlar taze, sürüm korumalı anlık görüntüde aynen taşınır.
-- `~/.local/state/routelane/system-primary-v1.json` (XDG state dizinine uyar)
-  yalnız eski/yazılan metrikleri, kimliği, ilgisiz ayarların hash'lerini ve
-  bekleyen işlem niyetini tutar. Tam profil, IP hedefleri veya sır saklamaz.
-  Özel dizin/0600 dosya, symlink reddi, boyut/sayı sınırı ve süreçler arası kilit vardır.
-- Her D-Bus yazmasından **önce** niyet kalıcıdır. Zaman aşımı/çökme sonrası
-  belirsiz işlem tekrarlanmaz. Önceki durum hâlâ görünüyorsa, geç kalmış yazmanın
-  üzerine kontrolsüz Undo gönderilmez; hedef değer gözlenene kadar kayıt korunur.
-- **Önceki önceliği geri al** ayrı onay ister. UUID, arayüz/fiziksel kimlik,
-  diğer ayarların hash'i ve metrikler hâlâ kayıtla uyuşmalıdır. Kayıtta alan
-  başlangıçta yoksa Undo onu kaldırır; otomatik `-1` ile karıştırmaz.
-- Geri alma yalnız öncelik alanını düzeltir. Başka bir aracın değişikliği,
-  belirsizlik, kapalı bağlantı veya yazılamayan kayıt varsa durur; geniş reset yoktur.
+| Değişir | Değişmez |
+| --- | --- |
+| Seçilen NetworkManager profilinin IPv4 önceliği (`ipv4.route-metric`) | Diğer bağlantıların profilleri |
+| Bu profilin varsayılan önceliği kullanan diğer rotaları | DNS ve IPv6 ayarları |
+| | Otomatik bağlanma; bağlantının açık veya kapalı olması |
 
-## Uyumluluk
+- Değişiklik RouteLane kapandıktan sonra da kalır.
+- Bağlantı kesilmez, ancak bazı oturumlar yeniden bağlanabilir.
+- Daha sonra başka bir araç önceliği değiştirirse RouteLane onunla yarışmaz,
+  yalnız gösterir.
 
-Standart bağımsız Ethernet/Wi-Fi profilleri ve IPv4 içindir. Diğer routing
-özellikleri değişmez. Güvenli otomatik ayar için **NetworkManager 1.44+** gerekir:
-profil sürümüne bağlı `Update2` bu sürümde sağlanır; dış IP/rota korumalı
-`Reapply` 1.42'den itibaren mevcuttur. Eski sürüm/başka yönetici için bu eylem
-kullanılamaz olarak açıklanır; sessizce güvensiz yönteme düşülmez.
-[Update2 belgesi](https://networkmanager.dev/docs/api/latest/gdbus-org.freedesktop.NetworkManager.Settings.Connection.html),
-[Reapply belgesi](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/gdbus-org.freedesktop.NetworkManager.Device.html).
+## Ne zaman kullanılamaz?
 
-`route-metric`, yalnız default'a değil profilin varsayılan metriğini kullanan
-diğer rotalara da uygulanır; onay metni bu yüzden bu etkiyi açıklar.
-[IPv4 ayar sözleşmesi](https://www.networkmanager.dev/docs/api/latest/settings-ipv4.html).
+- NetworkManager 1.44'ten eskiyse veya ağı başka bir araç yönetiyorsa.
+- Bağlantı kapalıysa, IPv4 adresi veya ağ geçidi yoksa.
+- Bağımsız bir Ethernet veya Wi-Fi profili değilse (örneğin VPN).
+- Başka bir çıkışın önceliği zaten en yüksekse (0), varsayılan rotalar eşit ya
+  da karmaşıksa, profil özel rota tablosu kullanıyorsa.
 
-## Kod, doğrulama ve sınırlar
+Bu durumlarda RouteLane nedenini söyler ve daha riskli bir yola başvurmaz.
 
-- `src/system_primary/`: dar backend arayüzü, native D-Bus adaptörü, özel kayıt
-  ve onay/geri alma motoru. Helper/daemon IPC ve kernel planner değiştirilmedi.
-- `src/ui/system_primary.rs`: onay, hata, başarı, meşgul durum ve taze durum
-  gösterimi. İşlem sürerken GUI/tepsi yönlendirme mutasyonları ve çıkış kilitlidir.
-- Rootless testler: değişmiş onay, cihaz/profil değişimi, metrik çakışması,
-  yarım işlem, belirsiz geç yazma, yinelenen onay ve güvenli geri alma.
-- `scripts/run-gtk-smoke.sh`: özel bus'ta TR/EN GTK akışları ve sahte
-  NetworkManager üzerinde gerçek D-Bus payload/flags/sürüm sözleşmesi.
-  Testte system bus da özel bus'a yöneltilir; host NM/Polkit devreye girmez.
-- Ayrı opt-in **salt okunur** host testi: `ROUTELANE_NM_READONLY_INTERFACE`
-  ile gerçek GetSettings/GetAppliedConnection ve topology gözlemi.
+## Güvenlik ayrıntıları
 
-Yeni kodla gerçek NetworkManager üzerinde **yazma/Reapply ve etkileşimli Polkit**
-henüz uçtan uca doğrulanmadı. Ubuntu/Debian/Fedora'nın bu eyleme ait ayrı
-paket ve canlı ağ kabulü de açık kapıdır; mock testler gerçek trafik kanıtı
-değildir. Paket kurmak veya servisi yeniden başlatmak bu geliştirme işine dahil değildir.
+- **Yetki NetworkManager'ındır.** Kendi Polkit sorusunu sorar. RouteLane parola
+  saklamaz; `sudo`, kabuk komutu veya root helper'ı kullanmaz.
+- **Yalnız onayladığınız profile yazılır.** Profil, cihaz ve NetworkManager
+  kimliği onaya bağlıdır. Arada biri değişirse işlem durur.
+- **Eşzamanlı değişiklik ezilmez.** Kayıt (`Update2`) ve uygulama (`Reapply`)
+  sürüm denetimiyle yapılır; dışarıdan eklenmiş adres ve rotalar korunur.
+- **Yeni öncelik**, görülen diğer varsayılan rotalardan küçük ve en çok 50'dir.
+- **Geri alma kaydı** `~/.local/state/routelane/system-primary-v1.json`
+  dosyasındadır; yalnız siz okuyabilirsiniz. Eski ve yeni önceliği, kimliği ve
+  diğer ayarların özetini tutar; tam profili veya parola tutmaz.
+- **Yarım kalan işlem tekrarlanmaz.** Zaman aşımı veya çökmeden sonra gerçek
+  durum görülene kadar kayıt korunur.
+- **Geri alma yalnız önceliği düzeltir.** Kimlik veya diğer ayarlar değişmişse
+  durur.
 
-UI test verisiyle [TR ekranı](screenshots/overview-tray/system-primary-tr.png)
-ve [EN ekranı](screenshots/overview-tray/system-primary-en.png).
+## Kod ve doğrulama
+
+- `src/system_primary/`: işlem, kayıt ve D-Bus bağlantısı.
+- `src/ui/system_primary.rs`: ekran ve onay.
+- Testler sahte bir NetworkManager ile çalışır; `scripts/run-gtk-smoke.sh` bunu
+  özel bir D-Bus üzerinde de sınar.
+
+**NOT VERIFIED:** gerçek NetworkManager'da bu kodla yazma ve geri alma,
+etkileşimli parola penceresi, Ubuntu/Debian/Fedora'da ayrı kabul.
+
+## Kaynaklar
+
+- [NetworkManager `Update2`](https://networkmanager.dev/docs/api/latest/gdbus-org.freedesktop.NetworkManager.Settings.Connection.html)
+- [NetworkManager `Reapply`](https://networkmanager.pages.freedesktop.org/NetworkManager/NetworkManager/gdbus-org.freedesktop.NetworkManager.Device.html)
+- [IPv4 ayarları](https://www.networkmanager.dev/docs/api/latest/settings-ipv4.html)

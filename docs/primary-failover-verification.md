@@ -1,5 +1,10 @@
 # Birincil bağlantı ve otomatik yedeğe geçiş — doğrulama kaydı
 
+> **Tarihli kayıt (15 Ekim 2026).** Özet: Ubuntu 22.04, 24.04 ve 26.04 x86_64
+> üzerinde geçti; 26.04'te aralıklı test hataları görüldü. Debian, Fedora ve
+> aarch64 denenmedi. Güncel durum:
+> [Release status](development.md#release-status).
+
 Bu belge planın (`docs/superpowers/plans/2026-10-14-primary-connection-failover.md`)
 Task 11 ve Task 12 kabul kanıtını tutar. Her satır ya **PASS** (komut, ortam ve
 gözlenen çıktı ile), ya **NOT VERIFIED** (altyapı yok ya da çalıştırılmadı) olarak
