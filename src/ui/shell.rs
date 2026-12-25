@@ -50,12 +50,12 @@ fn navigation_bar(stack: &gtk::Stack, texts: Texts, style: TabStyle) -> gtk::Box
     });
     let mut first: Option<gtk::ToggleButton> = None;
     for (section, label, icon) in [
-        (Section::Overview, texts.ux.overview, "view-grid-symbolic"),
+        (Section::Overview, texts.ux.overview, "user-home-symbolic"),
         (Section::Rules, texts.ux.rules, "view-list-symbolic"),
         (
             Section::Applications,
             texts.ux.applications,
-            "application-x-executable-symbolic",
+            "view-grid-symbolic",
         ),
         (
             Section::Connections,

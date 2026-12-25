@@ -18,10 +18,16 @@ const CSS: &str = "
 /// The widest a page's content gets; every section shares one column.
 const CONTENT_WIDTH: i32 = 860;
 
+/// Where the icons are before they are installed.
+#[cfg(debug_assertions)]
+pub const SOURCE_ICONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/icons");
+
 pub fn install() {
     let Some(display) = gtk::gdk::Display::default() else {
         return;
     };
+    #[cfg(debug_assertions)]
+    gtk::IconTheme::for_display(&display).add_search_path(SOURCE_ICONS);
     let provider = gtk::CssProvider::new();
     provider.load_from_data(CSS.as_bytes());
     gtk::StyleContext::add_provider_for_display(

@@ -326,7 +326,7 @@ fn empty_state(
     match section {
         Section::Applications => (
             texts.ux.no_apps_title,
-            "application-x-executable-symbolic",
+            "view-grid-symbolic",
             texts.ux.no_apps,
         ),
         Section::Connections => (
@@ -376,7 +376,7 @@ mod empty_tests {
                 (Section::Rules, "view-list-symbolic", texts.ux.no_rules),
                 (
                     Section::Applications,
-                    "application-x-executable-symbolic",
+                    "view-grid-symbolic",
                     texts.ux.no_apps,
                 ),
                 (

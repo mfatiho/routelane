@@ -224,11 +224,17 @@ impl WindowUi {
         if !allowed {
             return;
         }
-        let Some(window) = self.window.upgrade() else {
-            return;
-        };
+        if self.present_from_tray().is_some() {
+            // Exactly the same preview, confirmation and authorization flow.
+            self.shell.primary.emit_clicked();
+        }
+    }
+
+    /// Shows the window for a tray click. An open dialog comes forward instead
+    /// and gets `None`: the click must not bypass, replace or stack on it.
+    fn present_from_tray(&self) -> Option<adw::ApplicationWindow> {
+        let window = self.window.upgrade()?;
         window.present();
-        // A tray click must not bypass or replace an open confirmation dialog.
         if let Some(dialog) = gtk::Window::list_toplevels()
             .into_iter()
             .filter_map(|widget| widget.downcast::<gtk::Window>().ok())
@@ -239,10 +245,33 @@ impl WindowUi {
             })
         {
             dialog.present();
-            return;
+            return None;
         }
-        // Exactly the same preview, confirmation and authorization flow.
-        self.shell.primary.emit_clicked();
+        Some(window)
+    }
+
+    fn open_from_tray(self: &Rc<Self>, command: &TrayCommand) {
+        let Some(window) = self.present_from_tray() else {
+            return;
+        };
+        let activate = |action: &str, target: Option<&glib::Variant>| {
+            if let Err(error) = gtk::prelude::WidgetExt::activate_action(&window, action, target) {
+                log::warn!("tray action {action}: {error}");
+            }
+        };
+        match command {
+            TrayCommand::ShowOverview => self.shell.select(Section::Overview),
+            TrayCommand::ShowLane(id) => {
+                self.shell.select(Section::Connections);
+                activate("win.show-lane-detail", Some(&id.as_str().to_variant()));
+            }
+            TrayCommand::CheckSite => activate("win.check-site", None),
+            TrayCommand::AddRule if self.editable() => {
+                self.shell.select(Section::Rules);
+                self.open_rule(None);
+            }
+            _ => {}
+        }
     }
 
     fn save_profile(self: &Rc<Self>, candidate: Profile) -> bool {
@@ -1650,19 +1679,16 @@ fn build_window_with_repository(
                     ui.route_from_tray(action);
                 }
             }
-            TrayCommand::ShowProblem => {
-                if let Some(ui) = weak_ui.upgrade() {
-                    ui.shell.select(Section::Overview);
-                    if let Some(window) = weak_window.upgrade() {
-                        window.present();
-                    }
-                }
-            }
             TrayCommand::Quit => {
                 if weak_ui.upgrade().is_some_and(|ui| {
                     !ui.controller.session().is_busy() && !ui.connections.system_primary.is_busy()
                 }) {
                     app_quit.quit();
+                }
+            }
+            command => {
+                if let Some(ui) = weak_ui.upgrade() {
+                    ui.open_from_tray(&command);
                 }
             }
         };
@@ -1767,6 +1793,30 @@ pub(crate) mod tests {
                 && indicator.settings().is_gtk_enable_animations(),
             "only verified healthy routing pulses"
         );
+    }
+
+    /// A tray row opens its dialog, and never a second one on top.
+    fn assert_tray_shortcuts(window: &adw::ApplicationWindow, texts: Texts) {
+        let ui = LAST_UI.with(|ui| ui.borrow().upgrade()).unwrap();
+        ui.open_from_tray(&TrayCommand::CheckSite);
+        drain();
+        let dialog = transient(window);
+        assert_eq!(dialog.title().as_deref(), Some(texts.site.window_title));
+        ui.open_from_tray(&TrayCommand::AddRule);
+        drain();
+        assert_eq!(
+            transient(window),
+            dialog,
+            "the open dialog stays the only one"
+        );
+        escape(&dialog);
+        drain();
+        ui.open_from_tray(&TrayCommand::AddRule);
+        drain();
+        let editor = transient(window);
+        assert!(find_named(editor.upcast_ref(), "rule-target").is_some());
+        escape(&editor);
+        drain();
     }
 
     /// Ask, read the answer, and continue to a rule for the same site.
@@ -2483,6 +2533,7 @@ pub(crate) mod tests {
         assert!(!dialog.is_visible());
         assert!(requests.try_recv().is_err());
         assert_site_check(&window, &requests, &events, texts);
+        assert_tray_shortcuts(&window, texts);
         let sample = Rule {
             id: "plain-label".into(),
             enabled: true,
@@ -4106,8 +4157,9 @@ pub(crate) mod tests {
                                     day,
                                 },
                                 UsageTotals {
-                                    rx: 1_100_000_000,
-                                    tx: 100_000_000,
+                                    rx: [21, 9, 4, 0, 13, 3, 7, 28, 16][day as usize - 1]
+                                        * 100_000_000,
+                                    tx: 100_000_000 * u64::from(day != 4),
                                 },
                             )
                         })
@@ -4116,13 +4168,12 @@ pub(crate) mod tests {
                         rx_per_second: 1_800_000,
                         tx_per_second: 120_000,
                     }),
-                    recent_rates: vec![
-                        UsageRate {
-                            rx_per_second: 1_800_000,
-                            tx_per_second: 120_000
-                        };
-                        60
-                    ],
+                    recent_rates: (0..60u64)
+                        .map(|second| UsageRate {
+                            rx_per_second: 900_000 + (second * second * 7919) % 900_001,
+                            tx_per_second: 60_000 + (second * 7919) % 300_001,
+                        })
+                        .collect(),
                 },
                 LaneUsage {
                     lane_id: "wifi".into(),
@@ -4299,7 +4350,19 @@ pub(crate) mod tests {
                 .unwrap()
                 .emit_clicked();
             drain();
-            assert_eq!(legend.is_visible(), label == texts.usage.period);
+            // One series needs no key; two rates or a daily share do.
+            assert_eq!(legend.is_visible(), label != texts.usage.last_seven_days);
+            if label == texts.usage.live_rate {
+                assert!(has_label(
+                    legend.upcast_ref(),
+                    &format!(
+                        "{}  {}",
+                        texts.usage.download,
+                        if tr { "1,8 MB/s" } else { "1.8 MB/s" }
+                    )
+                ));
+                screenshot(&detail, &format!("lane-live-{tag}.png"));
+            }
         }
         find_button(detail.upcast_ref(), texts.usage.period)
             .unwrap()

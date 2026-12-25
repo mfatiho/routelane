@@ -2,7 +2,15 @@
 
 Güncelleme: 25 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
-## En son kayıt — “Site denetle” (25 Aralık 2026)
+## En son kayıt — simge, grafikler ve tepsi menüsü (25 Aralık 2026)
+
+- **Simge:** RouteLane'in kendi simgesi `data/icons/hicolor` altında; deb ve rpm kurar. Tepside üç hâl var: açık, kapalı, sorun. Hata ayıklama derlemesi simgeleri depodan okur.
+- **Grafikler:** `src/ui/charts.rs`. Değer ekseni, yuvarlak üstlü ince çubuklar, günlük pay çizgisi ve gösterge, fareyle gün/saniye ayrıntısı; canlı hızda en yeni örnek hep sağda. Renkler açık ve koyu zeminde renk körlüğü denetiminden geçti; sistem vurgu rengi bilerek kullanılmaz (bazı dağıtımlarda turuncu). Bağlantı satırlarında tür simgesi ve son 7 günün çubukları.
+- **Tepsi:** Durum ve çıkış, aç/kapat, bağlantılar (dörtten fazlası alt menüde), Site denetle, Kural ekle, pencere, çıkış. Açık bir pencerenin üstüne ikinci pencere açılmaz.
+- **Yerel doğrulama:** Testler, açık ve koyu temada izole GTK, biçim ve iki özellik kümesinde Clippy geçti. İki GTK testi aynı anda çalıştırılamaz (8081 bağlantı noktası çakışır). Tepsi menüsü gerçek panelde NOT VERIFIED.
+- **Karar (kullanıcı):** Kuralı olan sitelerin yeni adresleri, yönlendirme açılırken verilen tek onaydan sonra sorulmadan eklenebilir. `*.site.com` bu kararın dışındadır.
+
+## Önceki kayıt — “Site denetle” (25 Aralık 2026)
 
 Kullanıcı önerilen özellikleri sırayla istedi: (1) bu araç, (2) adreslerin kendiliğinden güncellenmesi ve `*.site.com` kuralları, (3) kota koruması.
 

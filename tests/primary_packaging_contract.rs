@@ -35,6 +35,22 @@ const OWNED_FILES: &[(&str, &str)] = &[
         "/usr/share/polkit-1/actions/io.github.routelane.policy",
         "0644",
     ),
+    (
+        "/usr/share/icons/hicolor/scalable/apps/io.github.routelane.svg",
+        "0644",
+    ),
+    (
+        "/usr/share/icons/hicolor/symbolic/apps/io.github.routelane-symbolic.svg",
+        "0644",
+    ),
+    (
+        "/usr/share/icons/hicolor/symbolic/apps/io.github.routelane-off-symbolic.svg",
+        "0644",
+    ),
+    (
+        "/usr/share/icons/hicolor/symbolic/apps/io.github.routelane-attention-symbolic.svg",
+        "0644",
+    ),
 ];
 
 fn read(path: &str) -> String {

@@ -1,4 +1,5 @@
 use crate::ui::{
+    charts::{week_bars, QuotaBar},
     confirm::confirm_destructive_action,
     controller::UiController,
     form::{choice_entry, choice_model, chosen, Form},
@@ -9,7 +10,7 @@ use crate::ui::{
     },
     settings::{add_lane, delete_lane, lane_edit_error_text, rename_lane, routed_rule_count},
     shell::Section,
-    usage_widgets::{format_bytes, format_gb, format_limit, QuotaBar},
+    usage_widgets::{format_bytes, format_gb, format_limit},
 };
 use gtk4::{self as gtk, prelude::*};
 use libadwaita::{self as adw, prelude::*};
@@ -142,6 +143,30 @@ impl InterfaceChoice {
     }
     fn label(&self, texts: Texts) -> String {
         format!("{} ({})", self.kind_label(texts), self.name)
+    }
+}
+
+impl InterfaceKind {
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Ethernet => "network-wired-symbolic",
+            Self::Wifi => "network-wireless-symbolic",
+            Self::Mobile => "network-cellular-signal-excellent-symbolic",
+            Self::Usb => "media-removable-symbolic",
+            Self::Vpn => "network-vpn-symbolic",
+            Self::Virtual => "network-server-symbolic",
+        }
+    }
+}
+
+/// The icon of the kind of link behind `interface`; an unplugged one has no
+/// kind to read and gets the general one.
+pub(crate) fn interface_icon(interface: &str) -> &'static str {
+    let directory = std::path::Path::new("/sys/class/net").join(interface);
+    if directory.exists() {
+        interface_kind(&directory).icon()
+    } else {
+        "network-wired-symbolic"
     }
 }
 
@@ -585,7 +610,7 @@ pub struct ConnectionsPage {
     rendered: Rc<RefCell<Option<Vec<Lane>>>>,
     primary: Rc<PrimaryControls>,
     controller: Rc<UiController>,
-    usage_rows: RefCell<Vec<(LaneId, adw::ActionRow, gtk::Box)>>,
+    usage_rows: RefCell<Vec<(LaneId, adw::ActionRow, gtk::Image, gtk::Box)>>,
     role_boxes: RefCell<Vec<(LaneId, gtk::Box)>>,
 }
 
@@ -796,6 +821,10 @@ impl ConnectionsPage {
                 .activatable(true)
                 .build();
             row.set_widget_name(&format!("lane-row-{}", lane.id.as_str()));
+            let kind = gtk::Image::new();
+            kind.add_css_class("dim-label");
+            kind.set_accessible_role(gtk::AccessibleRole::Presentation);
+            row.add_prefix(&kind);
             let roles = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             row.add_suffix(&roles);
             self.role_boxes.borrow_mut().push((lane.id.clone(), roles));
@@ -804,7 +833,7 @@ impl ConnectionsPage {
             row.add_suffix(&usage_box);
             self.usage_rows
                 .borrow_mut()
-                .push((lane.id.clone(), row.clone(), usage_box));
+                .push((lane.id.clone(), row.clone(), kind, usage_box));
             let parent = self.parent.clone();
             let lane_copy = lane.clone();
             let controller = self.controller.clone();
@@ -930,11 +959,13 @@ impl ConnectionsPage {
 
     fn update_usage(&self) {
         let session = self.controller.session();
-        for (id, row, box_) in self.usage_rows.borrow().iter() {
+        for (id, row, kind, box_) in self.usage_rows.borrow().iter() {
             let profile = self.profile.borrow();
             let Some(lane) = profile.lanes.iter().find(|lane| &lane.id == id) else {
                 continue;
             };
+            // A modem can be plugged in after the row was built.
+            kind.set_icon_name(Some(interface_icon(lane.interface.as_str())));
             let usage = session.lane_usage(lane);
             let texts = self.texts.usage;
             let language = self.texts.language;
@@ -998,6 +1029,9 @@ impl ConnectionsPage {
                 bar.set_widget_name(&format!("quota-bar-{}", id.as_str()));
                 box_.append(&bar);
             } else if let Some(usage) = usage {
+                if let Some(bars) = week_bars(usage) {
+                    box_.append(&bars);
+                }
                 let label = gtk::Label::new(Some(&seven_day_totals(usage, self.texts)));
                 label.set_widget_name(&format!("lane-usage-{}", id.as_str()));
                 label.add_css_class("caption");

@@ -66,6 +66,8 @@ install -d -m 0755 \
     "${PACKAGE_ROOT}/usr/lib/tmpfiles.d" \
     "${PACKAGE_ROOT}/usr/share/applications" \
     "${PACKAGE_ROOT}/usr/share/dbus-1/system.d" \
+    "${PACKAGE_ROOT}/usr/share/icons/hicolor/scalable/apps" \
+    "${PACKAGE_ROOT}/usr/share/icons/hicolor/symbolic/apps" \
     "${PACKAGE_ROOT}/usr/share/dbus-1/system-services" \
     "${PACKAGE_ROOT}/usr/share/polkit-1/actions"
 
@@ -90,6 +92,14 @@ install -m 0644 "${REPO_ROOT}/data/io.github.routelane.Helper.conf" \
     "${PACKAGE_ROOT}/usr/share/dbus-1/system.d/io.github.routelane.Helper.conf"
 install -m 0644 "${REPO_ROOT}/data/io.github.routelane.desktop" \
     "${PACKAGE_ROOT}/usr/share/applications/io.github.routelane.desktop"
+install -m 0644 "${REPO_ROOT}/data/icons/hicolor/scalable/apps/io.github.routelane.svg" \
+    "${PACKAGE_ROOT}/usr/share/icons/hicolor/scalable/apps/io.github.routelane.svg"
+install -m 0644 "${REPO_ROOT}/data/icons/hicolor/symbolic/apps/io.github.routelane-symbolic.svg" \
+    "${PACKAGE_ROOT}/usr/share/icons/hicolor/symbolic/apps/io.github.routelane-symbolic.svg"
+install -m 0644 "${REPO_ROOT}/data/icons/hicolor/symbolic/apps/io.github.routelane-off-symbolic.svg" \
+    "${PACKAGE_ROOT}/usr/share/icons/hicolor/symbolic/apps/io.github.routelane-off-symbolic.svg"
+install -m 0644 "${REPO_ROOT}/data/icons/hicolor/symbolic/apps/io.github.routelane-attention-symbolic.svg" \
+    "${PACKAGE_ROOT}/usr/share/icons/hicolor/symbolic/apps/io.github.routelane-attention-symbolic.svg"
 install -m 0644 "${REPO_ROOT}/data/io.github.routelane.policy" \
     "${PACKAGE_ROOT}/usr/share/polkit-1/actions/io.github.routelane.policy"
 

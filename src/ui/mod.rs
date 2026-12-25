@@ -1,5 +1,6 @@
 pub mod application_editor;
 pub mod application_row;
+pub mod charts;
 pub mod confirm;
 pub mod connections;
 pub mod controller;

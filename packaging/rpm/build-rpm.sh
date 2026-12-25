@@ -77,6 +77,10 @@ REQUIRED_FILES=(
     "-rw-r--r-- root/root /usr/share/dbus-1/system-services/io.github.routelane.Helper.service"
     "-rw-r--r-- root/root /usr/share/dbus-1/system.d/io.github.routelane.Helper.conf"
     "-rw-r--r-- root/root /usr/share/applications/io.github.routelane.desktop"
+    "-rw-r--r-- root/root /usr/share/icons/hicolor/scalable/apps/io.github.routelane.svg"
+    "-rw-r--r-- root/root /usr/share/icons/hicolor/symbolic/apps/io.github.routelane-symbolic.svg"
+    "-rw-r--r-- root/root /usr/share/icons/hicolor/symbolic/apps/io.github.routelane-off-symbolic.svg"
+    "-rw-r--r-- root/root /usr/share/icons/hicolor/symbolic/apps/io.github.routelane-attention-symbolic.svg"
     "-rw-r--r-- root/root /usr/share/polkit-1/actions/io.github.routelane.policy"
 )
 

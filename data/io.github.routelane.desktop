@@ -3,7 +3,7 @@ Type=Application
 Name=RouteLane
 Comment=Policy-based routing desktop application
 Exec=env RUST_BACKTRACE=1 routelane
-Icon=network-vpn-symbolic
+Icon=io.github.routelane
 Terminal=false
 Categories=Network;System;
 StartupNotify=true

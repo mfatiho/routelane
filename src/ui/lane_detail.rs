@@ -1,8 +1,9 @@
 use super::{
+    charts::{ChartMode, QuotaBar, UsageChart},
     controller::UiController,
     i18n::Texts,
     quota_dialog,
-    usage_widgets::{format_gb, format_limit, reset_date, ChartMode, QuotaBar, UsageChart},
+    usage_widgets::{format_gb, format_limit, reset_date},
 };
 use gtk4::{self as gtk, prelude::*};
 use libadwaita::{self as adw, prelude::*};

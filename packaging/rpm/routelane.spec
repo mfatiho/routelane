@@ -36,6 +36,10 @@ install -D -m 0644 %{routelane_root}/data/routelane-tmpfiles.conf %{buildroot}/u
 install -D -m 0644 %{routelane_root}/data/io.github.routelane.Helper.service %{buildroot}/usr/share/dbus-1/system-services/io.github.routelane.Helper.service
 install -D -m 0644 %{routelane_root}/data/io.github.routelane.Helper.conf %{buildroot}/usr/share/dbus-1/system.d/io.github.routelane.Helper.conf
 install -D -m 0644 %{routelane_root}/data/io.github.routelane.desktop %{buildroot}/usr/share/applications/io.github.routelane.desktop
+install -D -m 0644 %{routelane_root}/data/icons/hicolor/scalable/apps/io.github.routelane.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/io.github.routelane.svg
+install -D -m 0644 %{routelane_root}/data/icons/hicolor/symbolic/apps/io.github.routelane-symbolic.svg %{buildroot}/usr/share/icons/hicolor/symbolic/apps/io.github.routelane-symbolic.svg
+install -D -m 0644 %{routelane_root}/data/icons/hicolor/symbolic/apps/io.github.routelane-off-symbolic.svg %{buildroot}/usr/share/icons/hicolor/symbolic/apps/io.github.routelane-off-symbolic.svg
+install -D -m 0644 %{routelane_root}/data/icons/hicolor/symbolic/apps/io.github.routelane-attention-symbolic.svg %{buildroot}/usr/share/icons/hicolor/symbolic/apps/io.github.routelane-attention-symbolic.svg
 install -D -m 0644 %{routelane_root}/data/io.github.routelane.policy %{buildroot}/usr/share/polkit-1/actions/io.github.routelane.policy
 
 # Install and upgrade ($1 >= 1), as the deb postinst "configure".
@@ -119,4 +123,8 @@ fi
 %attr(0644, root, root) /usr/share/dbus-1/system-services/io.github.routelane.Helper.service
 %attr(0644, root, root) /usr/share/dbus-1/system.d/io.github.routelane.Helper.conf
 %attr(0644, root, root) /usr/share/applications/io.github.routelane.desktop
+%attr(0644, root, root) /usr/share/icons/hicolor/scalable/apps/io.github.routelane.svg
+%attr(0644, root, root) /usr/share/icons/hicolor/symbolic/apps/io.github.routelane-symbolic.svg
+%attr(0644, root, root) /usr/share/icons/hicolor/symbolic/apps/io.github.routelane-off-symbolic.svg
+%attr(0644, root, root) /usr/share/icons/hicolor/symbolic/apps/io.github.routelane-attention-symbolic.svg
 %attr(0644, root, root) /usr/share/polkit-1/actions/io.github.routelane.policy

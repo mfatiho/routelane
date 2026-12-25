@@ -649,10 +649,12 @@ pub struct Texts {
     pub language_restart_title: &'static str,
     pub language_restart_body: &'static str,
     pub confirm: &'static str,
-    pub tray_description: &'static str,
+    pub tray_exit: &'static str,
+    pub tray_check_site: &'static str,
+    pub tray_add_rule: &'static str,
+    pub tray_quit_active: &'static str,
     pub tray_show: &'static str,
     pub tray_quit: &'static str,
-    pub tray_tooltip: &'static str,
     pub settings_title: &'static str,
     pub about_title: &'static str,
     pub version_title: &'static str,
@@ -730,10 +732,12 @@ impl LanguageTexts for Language {
                     "Dil paketini güncellemeden önce uygulamayı yeniden başlatmanız gerekiyor. Dil paketi değişikliğini onaylıyor musunuz?",
                 confirm: "Onayla",
 
-                tray_description: "Arayüz kapansa da yönlendirme çalışmaya devam eder.",
+                tray_exit: "Çıkış: {lane}",
+                tray_check_site: "Site denetle…",
+                tray_add_rule: "Kural ekle…",
+                tray_quit_active: "Arayüzden çık (yönlendirme sürer)",
                 tray_show: "RouteLane’i aç",
                 tray_quit: "Arayüzden çık",
-                tray_tooltip: "RouteLane",
                 settings_title: "Tercihler",
                 about_title: "Hakkında",
                 version_title: "Sürüm",
@@ -807,10 +811,12 @@ impl LanguageTexts for Language {
                     "The application must restart before updating the language pack. Do you want to confirm the language pack change?",
                 confirm: "Confirm",
 
-                tray_description: "Routing continues when the interface is closed.",
+                tray_exit: "Exit: {lane}",
+                tray_check_site: "Check a site…",
+                tray_add_rule: "Add rule…",
+                tray_quit_active: "Quit interface (routing keeps running)",
                 tray_show: "Open RouteLane",
                 tray_quit: "Quit interface",
-                tray_tooltip: "RouteLane",
                 settings_title: "Preferences",
                 about_title: "About",
                 version_title: "Version",
@@ -845,6 +851,10 @@ impl LanguageTexts for Language {
 
 #[derive(Debug, Clone, Copy)]
 pub struct UsageTexts {
+    pub above_share: &'static str,
+    pub daily_share: &'static str,
+    pub seconds_ago: &'static str,
+    pub now: &'static str,
     pub today_down_up: &'static str,
     pub period_used: &'static str,
     pub quota_badge: &'static str,
@@ -913,6 +923,10 @@ pub struct UsageTexts {
 }
 
 const USAGE_TR: UsageTexts = UsageTexts {
+    above_share: "Payı aşan kısım",
+    daily_share: "Günlük pay: {value}",
+    seconds_ago: "{n} sn önce",
+    now: "şimdi",
     today_down_up: "Bugün ↓ {down} ↑ {up}",
     period_used: "Bu dönem {used} / {limit} GB",
     quota_badge: "Kota %{percent}",
@@ -981,6 +995,10 @@ const USAGE_TR: UsageTexts = UsageTexts {
 };
 
 const USAGE_EN: UsageTexts = UsageTexts {
+    above_share: "Above the share",
+    daily_share: "Daily share: {value}",
+    seconds_ago: "{n} s ago",
+    now: "now",
     today_down_up: "Today ↓ {down} ↑ {up}",
     period_used: "This period {used} / {limit} GB",
     quota_badge: "Quota {percent}%",

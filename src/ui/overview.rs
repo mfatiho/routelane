@@ -403,6 +403,7 @@ pub(crate) fn routing_tone(session: &UiSession) -> Tone {
 pub(crate) struct ConnectionRow {
     pub name: String,
     pub title: String,
+    pub interface: String,
     pub subtitle: String,
     /// Enabled applications and rules saved for this connection.
     pub assigned: Option<String>,
@@ -473,6 +474,7 @@ pub(crate) fn connection_rows(
             ConnectionRow {
                 name: format!("overview-lane-{}", lane.id.as_str()),
                 title: lane.name.clone(),
+                interface: lane.interface.as_str().to_owned(),
                 subtitle: parts.join(" · "),
                 assigned: assigned_names(profile, &lane.id, texts, catalog),
                 tone: if off {
@@ -580,6 +582,13 @@ fn tone_icon(tone: Tone) -> gtk::Image {
     } else {
         icon.add_css_class("dim-label");
     }
+    icon.set_accessible_role(gtk::AccessibleRole::Presentation);
+    icon
+}
+/// An icon that only says what a row is about.
+fn plain_icon(name: &str) -> gtk::Image {
+    let icon = gtk::Image::from_icon_name(name);
+    icon.add_css_class("dim-label");
     icon.set_accessible_role(gtk::AccessibleRole::Presentation);
     icon
 }
@@ -829,12 +838,19 @@ impl Overview {
                     item.add_prefix(&tone_icon(Tone::Warning));
                     self.routing.append(&item);
                 }
-                "overview-ipv4" | "overview-ipv6" | "overview-applied-scope" if active => {
-                    self.routing.append(&item)
+                // An icon on every row keeps their texts on one line.
+                "overview-ipv4" | "overview-ipv6" if active => {
+                    item.add_prefix(&plain_icon("network-transmit-receive-symbolic"));
+                    self.routing.append(&item);
+                }
+                "overview-applied-scope" if active => {
+                    item.add_prefix(&plain_icon("view-list-symbolic"));
+                    self.routing.append(&item);
                 }
                 _ => details.add_row(&item),
             }
         }
+        details.add_prefix(&plain_icon("document-properties-symbolic"));
         self.routing.append(&details);
     }
 
@@ -850,11 +866,13 @@ impl Overview {
             let icon = tone_icon(lane.tone);
             if lane.tone == Tone::Inactive {
                 // The routing row shows that everything is off.
-                icon.set_icon_name(Some("network-wired-symbolic"));
+                icon.set_icon_name(Some(crate::ui::connections::interface_icon(
+                    &lane.interface,
+                )));
             }
             item.add_prefix(&icon);
             if let Some(quota) = &lane.quota_status {
-                let bar = crate::ui::usage_widgets::QuotaBar::new(quota, self.texts.language).area;
+                let bar = crate::ui::charts::QuotaBar::new(quota, self.texts.language).area;
                 bar.set_hexpand(false);
                 bar.set_valign(gtk::Align::Center);
                 bar.set_widget_name(&format!("{}-quota", lane.name));
