@@ -5,7 +5,10 @@ use routelane::{
     daemon::*,
     domain::*,
     ipc::*,
-    usage::{calendar::*, counters::*, events::*, notify::*, store::*, UsageService, UsageTotals},
+    usage::{
+        calendar::*, counters::*, events::*, notify::*, quota::LaneQuota, store::*, UsageService,
+        UsageTotals,
+    },
 };
 use std::sync::{
     atomic::{AtomicI64, Ordering},
@@ -44,6 +47,8 @@ struct HelperState {
     fail: bool,
     bad_response: bool,
     rollback_fails: bool,
+    refuse_stop: bool,
+    stop_requests: Vec<StopRequest>,
     activation_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 #[derive(Clone, Default)]
@@ -89,6 +94,7 @@ impl PrivilegedHelperClient for Helper {
             decision: Some(plan.primary.clone()),
             unmatched_traffic: Some(plan.unmatched_traffic),
             rule_dns: None,
+            stopped: Default::default(),
             grant: Some(RuntimeGrant {
                 owner_uid: 1000,
                 boot_id: "boot".into(),
@@ -109,6 +115,21 @@ impl PrivilegedHelperClient for Helper {
             response.status.generation += 1;
         }
         Ok(response)
+    }
+    async fn set_stopped_connections(
+        &self,
+        request: &StopRequest,
+    ) -> Result<RuntimeStatus, DaemonError> {
+        let mut state = self.0.lock().unwrap();
+        state.stop_requests.push(request.clone());
+        if state.refuse_stop || request.expected_generation != state.runtime.generation {
+            return Err(DaemonError::helper("stop refused"));
+        }
+        state.runtime.generation += 1;
+        state.runtime.stopped = request.stopped.clone();
+        let generation = state.runtime.generation;
+        state.plan.as_mut().unwrap().generation = generation;
+        Ok(state.runtime.clone())
     }
     async fn restore_runtime(&self, _: &str) -> Result<RuntimeStatus, DaemonError> {
         let mut state = self.0.lock().unwrap();
@@ -205,6 +226,8 @@ fn quota() -> LaneQuota {
         limit_bytes: 20_000_000_000,
         reset_day: 1,
         warn_percent: 80,
+        stop_percent: routelane::usage::quota::DEFAULT_STOP_PERCENT,
+        use_anyway: None,
     }
 }
 type Service = DaemonService<Empty, Empty, Helper, Config>;
@@ -363,7 +386,7 @@ async fn sampler_crossings_and_english_full_notification_are_recorded_once() {
     f.daemon.sample_usage().await;
     assert_eq!(
         f.notifications.0.lock().unwrap()[1].1,
-        "VINN quota is full — traffic was not stopped; your operator may charge extra."
+        "VINN quota is full — your operator may charge extra."
     );
     assert_eq!(f.usage.events(EventCategory::Quota).len(), 2);
     assert_eq!(
@@ -525,4 +548,160 @@ async fn runtime_changes_are_recorded_once_and_track_backup_usage() {
             ..
         }
     ));
+}
+
+fn metered() -> Profile {
+    let mut profile = profile();
+    profile.routing.quota_stop.insert("vinn".into());
+    profile
+}
+
+/// The sets of connections the daemon asked the helper to stop.
+fn stop_requests(f: &Fixture) -> Vec<Vec<String>> {
+    f.helper
+        .0
+        .lock()
+        .unwrap()
+        .stop_requests
+        .iter()
+        .map(|request| {
+            request
+                .stopped
+                .iter()
+                .map(|lane| lane.as_str().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+async fn correct(f: &Fixture, used_bytes: u64) {
+    let response = f
+        .daemon
+        .handle(DaemonEnvelope::new(
+            "correct",
+            DaemonRequest::CorrectUsage {
+                lane_id: "vinn".into(),
+                used_bytes,
+            },
+        ))
+        .await;
+    assert!(response.error.is_none(), "{response:?}");
+}
+
+#[tokio::test]
+async fn a_used_up_connection_is_stopped_once_and_opened_in_the_next_period() {
+    let f = fixture(Language::Tr);
+    f.usage.set_quota(&"vinn".into(), Some(quota())).unwrap();
+    f.daemon.apply_profile(metered()).await.unwrap();
+    correct(&f, 18_900_000_000).await;
+    f.daemon.sample_usage().await;
+    assert_eq!(stop_requests(&f).len(), 0);
+
+    correct(&f, 19_000_000_000).await;
+    f.notifications.0.lock().unwrap().clear();
+    f.daemon.sample_usage().await;
+    f.daemon.sample_usage().await;
+    assert_eq!(stop_requests(&f), [["vinn"]]);
+    let state = f.daemon.state().await;
+    assert_eq!(state.primary.stopped.len(), 1);
+    assert!(state.applied_profile.is_some());
+    let explained = f
+        .daemon
+        .handle(DaemonEnvelope::new(
+            "explain",
+            DaemonRequest::ExplainDestination {
+                host: "192.0.2.1".into(),
+            },
+        ))
+        .await;
+    let Some(DaemonResult::Destination(report)) = explained.result else {
+        panic!("{explained:?}");
+    };
+    assert_eq!(report.stopped, ["vinn".into()].into());
+    assert!(f
+        .usage
+        .events(EventCategory::Quota)
+        .iter()
+        .any(|event| matches!(event.kind, EventKind::QuotaStopped { .. })));
+    let told = f.notifications.0.lock().unwrap().clone();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].1, "VINN durduruldu — kotası dolmak üzere. Üzerinden internete trafik çıkmıyor · 1 Aralık'ta yenilenir");
+
+    f.clock.store(
+        local_midnight(LocalDate::parse("2026-12-01").unwrap()),
+        Ordering::SeqCst,
+    );
+    f.daemon.sample_usage().await;
+    assert_eq!(stop_requests(&f), [vec!["vinn"], vec![]]);
+    assert!(f.daemon.state().await.primary.stopped.is_empty());
+    assert_eq!(
+        f.notifications.0.lock().unwrap().last().unwrap().1,
+        "VINN yeniden açıldı."
+    );
+}
+
+#[tokio::test]
+async fn the_user_can_open_a_stopped_connection() {
+    let raised = LaneQuota {
+        limit_bytes: 30_000_000_000,
+        ..quota()
+    };
+    let lifted = LaneQuota {
+        use_anyway: Some(LocalDate::parse("2026-11-01").unwrap()),
+        ..quota()
+    };
+    for change in [Some(raised), Some(lifted), None] {
+        let f = fixture(Language::En);
+        f.usage.set_quota(&"vinn".into(), Some(quota())).unwrap();
+        f.daemon.apply_profile(metered()).await.unwrap();
+        correct(&f, 19_500_000_000).await;
+        f.daemon.sample_usage().await;
+        assert_eq!(f.daemon.state().await.primary.stopped.len(), 1);
+        f.usage.set_quota(&"vinn".into(), change).unwrap();
+        f.daemon.sample_usage().await;
+        assert!(f.daemon.state().await.primary.stopped.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_connection_that_may_not_be_stopped_is_only_reported() {
+    let f = fixture(Language::Tr);
+    f.usage.set_quota(&"vinn".into(), Some(quota())).unwrap();
+    f.daemon.apply_profile(profile()).await.unwrap();
+    correct(&f, 25_000_000_000).await;
+    f.daemon.sample_usage().await;
+    assert_eq!(stop_requests(&f).len(), 0);
+}
+
+#[tokio::test]
+async fn sampling_is_quick_near_the_stop_point_and_until_a_stop_succeeds() {
+    let f = fixture(Language::Tr);
+    let quick = std::time::Duration::from_secs(2);
+    f.usage.set_quota(&"vinn".into(), Some(quota())).unwrap();
+    f.daemon.apply_profile(metered()).await.unwrap();
+    correct(&f, 14_900_000_000).await;
+    f.daemon.sample_usage().await;
+    assert!(f.usage.interval() > quick);
+    correct(&f, 15_100_000_000).await;
+    f.daemon.sample_usage().await;
+    assert_eq!(f.usage.interval(), quick);
+
+    f.helper.0.lock().unwrap().refuse_stop = true;
+    correct(&f, 19_100_000_000).await;
+    f.daemon.sample_usage().await;
+    assert_eq!(f.usage.interval(), quick);
+    assert!(f.daemon.state().await.primary.stopped.is_empty());
+    f.helper.0.lock().unwrap().refuse_stop = false;
+    f.daemon.sample_usage().await;
+    assert_eq!(stop_requests(&f).len(), 2);
+    assert_eq!(f.daemon.state().await.primary.stopped.len(), 1);
+    f.daemon.sample_usage().await;
+    assert!(f.usage.interval() > quick);
+
+    // A connection that could not be opened is tried again as soon.
+    f.helper.0.lock().unwrap().refuse_stop = true;
+    f.usage.set_quota(&"vinn".into(), None).unwrap();
+    f.daemon.sample_usage().await;
+    assert_eq!(f.usage.interval(), quick);
+    assert_eq!(f.daemon.state().await.primary.stopped.len(), 1);
 }

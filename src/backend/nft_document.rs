@@ -313,6 +313,24 @@ fn controls(chain: &mut Chain, networks: &[IpNet]) {
     ]);
 }
 
+const QUOTA_STOP: &str = "quota_stop";
+
+/// Drops what leaves by a stopped connection, whoever sent it: open transfers,
+/// unmanaged and forwarded traffic too. A `return` goes back to the caller's
+/// own guards, so an exemption opens nothing else.
+fn quota_stop(plan: &KernelPlan) -> Chain {
+    let mut chain = Chain::regular(QUOTA_STOP);
+    controls(&mut chain, &[]);
+    for stopped in &plan.stopped {
+        let leaving = equal(meta("oifname"), stopped.interface.clone());
+        for local in &stopped.local_networks {
+            chain.rule(vec![leaving.clone(), destination(local), ret()]);
+        }
+        chain.rule(vec![leaving, json!({"counter":null}), json!({"drop":null})]);
+    }
+    chain
+}
+
 fn preserve_unmanaged_sessions(chain: &mut Chain) {
     chain.rule(vec![
         equal(ct("mark"), 0),
@@ -553,6 +571,11 @@ fn render(
 
         let mut reply = Chain::base("prerouting", "filter", "prerouting", -150);
         let mut egress = Chain::base("egress_guard", "filter", "postrouting", 99);
+        if !plan.stopped.is_empty() {
+            chains.push(quota_stop(plan));
+            // Before the exemption of forwarded traffic below.
+            egress.rule(vec![json!({"jump":{"target":QUOTA_STOP}})]);
+        }
         egress.rule(vec![matches(meta("iif"), "!=", json!(0)), ret()]);
         controls(&mut egress, &plan.local_networks);
         let mut nat = Chain::base("source_nat", "nat", "postrouting", 100);

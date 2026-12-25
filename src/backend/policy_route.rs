@@ -401,6 +401,7 @@ mod tests {
             profile_id: ProfileId::from("default"),
             lanes,
             rules: vec![],
+            stopped: vec![],
         }
     }
 

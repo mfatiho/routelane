@@ -124,6 +124,25 @@ fn automatic_addresses_join_a_site_without_interrupting_traffic() {
 }
 
 #[test]
+fn a_quota_stop_cuts_one_connection_until_it_is_released() {
+    run_scenario("quota_stop", |names| {
+        for lane in [0, 2] {
+            add_sink_target(names, lane, SHARED_TARGET);
+            install_observer(
+                &names.gateways[lane],
+                &format!("ip daddr {SHARED_TARGET}"),
+                "shared",
+            );
+        }
+        vec![
+            EchoServer::spawn(&names.sinks[0], &["198.51.100.77:7000"]),
+            EchoServer::spawn(&names.sinks[2], &["198.51.100.77:7000"]),
+            EchoServer::spawn(&names.gateways[0], &["10.10.1.1:7000"]),
+        ]
+    });
+}
+
+#[test]
 fn gui_closed_link_loss_fails_over_without_authorization_prompt() {
     run_scenario("loss_through_refresh", |names| {
         for lane in [0, 2] {
@@ -237,6 +256,7 @@ fn client_worker() {
         "rpf" => reverse_path_filtering(&names, &mut routing),
         "runtime_refresh" => runtime_refresh(&names, &mut routing),
         "automatic_addresses" => automatic_addresses(&names, &mut routing),
+        "quota_stop" => quota_stop(&names, &mut routing),
         "loss_through_refresh" => loss_through_refresh(&names, &mut routing),
         "local_controls" => local_controls(&names, &mut routing),
         "loss_signals" => loss_signals(&names, &mut routing),
@@ -615,6 +635,120 @@ fn automatic_addresses(names: &RunNames, routing: &mut Routing) {
     routing.cleanup();
 }
 
+/// A stopped primary sends nothing to the internet, not even for an open
+/// session, and nothing of it moves to the backup. Its own network stays
+/// reachable, a failover does not open it, and a release does.
+fn quota_stop(names: &RunNames, routing: &mut Routing) {
+    use routelane::backend::{StopRequest, RUNTIME_PROTOCOL_VERSION};
+    let Routing::Helper { helper, .. } = routing else {
+        panic!("a quota stop needs the real helper");
+    };
+    let primary = names.client_interfaces[0].clone();
+    let restore_primary_default = || {
+        run_ip([
+            "route",
+            "replace",
+            "default",
+            "via",
+            "10.10.1.1",
+            "dev",
+            &primary,
+            "metric",
+            "100",
+        ]);
+    };
+    restore_primary_default();
+    run_ip([
+        "route",
+        "replace",
+        "default",
+        "via",
+        "10.10.3.1",
+        "dev",
+        &names.client_interfaces[2],
+        "metric",
+        "200",
+    ]);
+    let mut activation = runtime_activation(names);
+    activation
+        .profile
+        .routing
+        .quota_stop
+        .insert(LANE_IDS[0].into());
+    let armed = helper.ok(json!({
+        "method": "activate_runtime",
+        "activation_json": serde_json::to_string(&activation).unwrap(),
+        "uid": 0,
+        "now_ms": 0,
+    }));
+    assert_eq!(armed["status"]["phase"], "Armed");
+    let stop = |generation: &Value, lanes: &[&str], now_ms: u64| {
+        let request = StopRequest {
+            protocol_version: RUNTIME_PROTOCOL_VERSION,
+            expected_generation: generation.as_u64().unwrap(),
+            stopped: lanes.iter().map(|lane| (*lane).into()).collect(),
+        };
+        json!({
+            "method": "set_stopped_connections",
+            "request_json": serde_json::to_string(&request).unwrap(),
+            "uid": 0,
+            "now_ms": now_ms,
+        })
+    };
+    let refused = helper.error(stop(&armed["status"]["generation"], &[LANE_IDS[2]], 1_000));
+    assert!(refused.contains("does not allow"), "{refused}");
+
+    let mut session = tcp_connect(SHARED_TARGET).expect("session over the primary");
+    assert_echo(&tcp_exchange(&mut session, "open"), 0, "open");
+    let sent = || [0, 2].map(|lane| gateway_counter(names, lane, "shared"));
+
+    let stopped = helper.ok(stop(&armed["status"]["generation"], &[LANE_IDS[0]], 2_000));
+    assert_eq!(stopped["stopped"], json!([LANE_IDS[0]]), "{stopped}");
+    assert_eq!(stopped["phase"], "Armed", "{stopped}");
+    let before = sent();
+    // The write may succeed locally; no answer can come back.
+    let _ = writeln!(session, "stopped");
+    let mut line = String::new();
+    let answer = BufReader::new(session.try_clone().unwrap()).read_line(&mut line);
+    assert!(!matches!(answer, Ok(length) if length > 0), "{line:?}");
+    assert!(tcp_connect(SHARED_TARGET).is_err(), "no new connection");
+    assert!(udp_exchange(SHARED_TARGET, "stopped").is_none());
+    assert_eq!(sent(), before, "nothing left, and nothing moved");
+    assert_echo(
+        &udp_exchange("10.10.1.1", "local").expect("the connection's own network"),
+        0,
+        "local",
+    );
+
+    // The backup takes over new flows while the stopped primary is down.
+    run_ip(["link", "set", &primary, "down"]);
+    let failover = helper.ok(json!({"method": "refresh_runtime", "now_ms": 10_000}));
+    assert_effective(&failover, "lane-c", None);
+    assert_eq!(failover["stopped"], json!([LANE_IDS[0]]));
+    let mut backup = tcp_connect(SHARED_TARGET).expect("new flow over the backup");
+    assert_echo(&tcp_exchange(&mut backup, "backup"), 2, "backup");
+    drop(backup);
+    run_ip(["link", "set", &primary, "up"]);
+    restore_primary_default();
+    helper.ok(json!({"method": "refresh_runtime", "now_ms": 11_000}));
+    let failback = helper.ok(json!({"method": "refresh_runtime", "now_ms": 17_000}));
+    assert_effective(&failback, "lane-a", None);
+    assert_eq!(failback["stopped"], json!([LANE_IDS[0]]));
+    let before = sent();
+    assert!(tcp_connect(SHARED_TARGET).is_err(), "still stopped");
+    assert_eq!(sent(), before);
+
+    let released = helper.ok(stop(&failback["generation"], &[], 20_000));
+    assert!(released
+        .get("stopped")
+        .is_none_or(|lanes| *lanes == json!([])));
+    let mut fresh = tcp_connect(SHARED_TARGET).expect("open again");
+    assert_echo(&tcp_exchange(&mut fresh, "fresh"), 0, "fresh");
+    eprintln!("evidence: primary/backup packets {:?}", sent());
+    drop((fresh, session));
+    routing.cleanup();
+}
+
 /// After one activation only kernel-evidence refreshes run (no further
 /// activation or authorization): carrier, address and main-default-route loss
 /// each fail over independently and fail back after five seconds; all links
@@ -838,6 +972,7 @@ fn runtime_activation(names: &RunNames) -> routelane::backend::RuntimeActivation
                 automatic_failover: true,
                 automatic_addresses: false,
                 rule_dns: false,
+                quota_stop: Default::default(),
             },
             lanes: (0..3)
                 .map(|index| Lane {
@@ -1023,6 +1158,7 @@ pub(super) fn scenario_plan(
         profile_id: ProfileId::from("primary-failover"),
         lanes,
         rules,
+        stopped: vec![],
     }
 }
 

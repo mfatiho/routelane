@@ -159,7 +159,8 @@ fn readme_documents_selective_scope_and_protocol_versions() {
         "Fedora 43/44",
         "usage-settings.json",
         "events-v1.jsonl",
-        "never stops or throttles traffic",
+        "Unless you turn on the stop below, that is all it does",
+        "is off by default\nand is disclosed and authorized once",
         "saved as schema version 4",
     ] {
         assert!(readme.contains(fact), "README must document {fact}");

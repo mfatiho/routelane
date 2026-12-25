@@ -65,6 +65,21 @@ async fn send(summary: &str, body: &str) -> zbus::Result<()> {
     Ok(())
 }
 
+const MONTHS: [(&str, &str); 12] = [
+    ("Ocak", "January"),
+    ("Şubat", "February"),
+    ("Mart", "March"),
+    ("Nisan", "April"),
+    ("Mayıs", "May"),
+    ("Haziran", "June"),
+    ("Temmuz", "July"),
+    ("Ağustos", "August"),
+    ("Eylül", "September"),
+    ("Ekim", "October"),
+    ("Kasım", "November"),
+    ("Aralık", "December"),
+];
+
 /// Possessive suffix of the last spoken word in a Turkish percentage.
 pub fn turkish_percent_suffix(percent: u8) -> &'static str {
     match percent % 10 {
@@ -94,51 +109,68 @@ pub fn quota_notification(
 ) -> String {
     match (language, crossing) {
         (Language::Tr, QuotaCrossing::Full { .. }) => {
-            format!("{lane} kotası doldu — trafik kesilmedi; operatörünüz ek ücret alabilir.")
+            format!("{lane} kotası doldu — operatörünüz ek ücret alabilir.")
         }
-        (Language::En, QuotaCrossing::Full { .. }) => format!(
-            "{lane} quota is full — traffic was not stopped; your operator may charge extra."
-        ),
+        (Language::En, QuotaCrossing::Full { .. }) => {
+            format!("{lane} quota is full — your operator may charge extra.")
+        }
         (_, QuotaCrossing::Warning { used, limit }) => {
             let left = gb(limit.saturating_sub(*used), language, true);
             let used = gb(*used, language, false);
             let limit = gb(*limit, language, true);
             let percent = settings.warn_percent;
-            let month = match language {
-                Language::Tr => [
-                    "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos",
-                    "Eylül", "Ekim", "Kasım", "Aralık",
-                ],
-                Language::En => [
-                    "January",
-                    "February",
-                    "March",
-                    "April",
-                    "May",
-                    "June",
-                    "July",
-                    "August",
-                    "September",
-                    "October",
-                    "November",
-                    "December",
-                ],
-            }[(reset.month - 1) as usize];
+            let date = reset_date(reset, language);
             match language {
                 Language::Tr => {
-                    let suffix = match reset.month {
-                        1 | 2 | 3 | 5 | 8 | 12 => "ta",
-                        9 | 10 => "de",
-                        _ => "da",
-                    };
                     let percent_suffix = turkish_percent_suffix(percent);
-                    format!("{lane} kotasının %{percent}{percent_suffix} doldu — {used} / {limit} GB · {left} GB kaldı · {} {month}'{suffix} yenilenir", reset.day)
+                    format!("{lane} kotasının %{percent}{percent_suffix} doldu — {used} / {limit} GB · {left} GB kaldı · {date} yenilenir")
                 }
-                Language::En => format!("{lane} quota is {percent}% used — {used} / {limit} GB · {left} GB left · renews on {} {month}", reset.day),
+                Language::En => format!("{lane} quota is {percent}% used — {used} / {limit} GB · {left} GB left · renews on {date}"),
             }
         }
     }
 }
+/// `stopped`: the connection was closed; otherwise it is open again.
+pub fn quota_stop_notification(
+    lane: &str,
+    stopped: bool,
+    reset: LocalDate,
+    language: Language,
+) -> String {
+    let date = reset_date(reset, language);
+    match (language, stopped) {
+        (Language::Tr, true) => format!(
+            "{lane} durduruldu — kotası dolmak üzere. Üzerinden internete trafik çıkmıyor · {date} yenilenir"
+        ),
+        (Language::En, true) => format!(
+            "{lane} was stopped — its quota is almost used up. It sends nothing to the internet · renews on {date}"
+        ),
+        (Language::Tr, false) => format!("{lane} yeniden açıldı."),
+        (Language::En, false) => format!("{lane} is open again."),
+    }
+}
+
+/// "1 Aralık'ta" or "1 December".
+fn reset_date(reset: LocalDate, language: Language) -> String {
+    let month = MONTHS
+        .get(usize::from(reset.month).saturating_sub(1))
+        .map_or("", |(tr, en)| match language {
+            Language::Tr => tr,
+            Language::En => en,
+        });
+    match language {
+        Language::Tr => {
+            let suffix = match reset.month {
+                1 | 2 | 3 | 5 | 8 | 12 => "ta",
+                9 | 10 => "de",
+                _ => "da",
+            };
+            format!("{} {month}'{suffix}", reset.day)
+        }
+        Language::En => format!("{} {month}", reset.day),
+    }
+}
+
 fn gb(bytes: u64, language: Language, trim: bool) -> String {
     let mut value = format!("{:.1}", bytes as f64 / 1_000_000_000.0);
     if trim && value.ends_with(".0") {
@@ -193,6 +225,8 @@ mod tests {
             limit_bytes: 20_000_000_000,
             reset_day: 1,
             warn_percent: 90,
+            stop_percent: crate::usage::quota::DEFAULT_STOP_PERCENT,
+            use_anyway: None,
         };
         let warning = QuotaCrossing::Warning {
             used: 18_000_000_000,
@@ -214,6 +248,8 @@ mod tests {
             limit_bytes: 20_000_000_000,
             reset_day: 1,
             warn_percent: 80,
+            stop_percent: crate::usage::quota::DEFAULT_STOP_PERCENT,
+            use_anyway: None,
         };
         let reset = LocalDate::parse("2026-12-01").unwrap();
         let warning = QuotaCrossing::Warning {
@@ -230,7 +266,7 @@ mod tests {
         );
         assert_eq!(
             quota_notification("VINN", &full, &settings, reset, Language::Tr),
-            "VINN kotası doldu — trafik kesilmedi; operatörünüz ek ücret alabilir."
+            "VINN kotası doldu — operatörünüz ek ücret alabilir."
         );
         assert_eq!(
             quota_notification("VINN", &warning, &settings, reset, Language::En),
@@ -238,7 +274,7 @@ mod tests {
         );
         assert_eq!(
             quota_notification("VINN", &full, &settings, reset, Language::En),
-            "VINN quota is full — traffic was not stopped; your operator may charge extra."
+            "VINN quota is full — your operator may charge extra."
         );
     }
 }

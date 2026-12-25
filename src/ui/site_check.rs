@@ -87,6 +87,11 @@ fn site_view(profile: &Profile, report: &DestinationReport, texts: SiteTexts) ->
         Some(DestinationExit::Blocked) => texts.title_blocked.to_owned(),
         Some(DestinationExit::Local) => texts.title_local.to_owned(),
         Some(DestinationExit::System) => texts.title_system.to_owned(),
+        Some(exit @ DestinationExit::Lane { lane_id, .. }) if report.stopped.contains(lane_id) => {
+            texts
+                .title_stopped
+                .replace("{lane}", &exit_name(exit, profile, texts))
+        }
         Some(exit) => texts
             .title_lane
             .replace("{lane}", &exit_name(exit, profile, texts)),
@@ -117,7 +122,13 @@ fn site_view(profile: &Profile, report: &DestinationReport, texts: SiteTexts) ->
         .map(|address| {
             let mut parts = vec![];
             if report.active {
-                parts.push(exit_name(&address.exit, profile, texts));
+                let name = exit_name(&address.exit, profile, texts);
+                parts.push(match &address.exit {
+                    DestinationExit::Lane { lane_id, .. } if report.stopped.contains(lane_id) => {
+                        format!("{name} ({})", texts.stopped)
+                    }
+                    _ => name,
+                });
                 if let Some(rule) = rule_name(address, profile) {
                     parts.push(texts.row_rule.replace("{rule}", &rule));
                 }
@@ -360,6 +371,7 @@ mod tests {
             active: true,
             addresses,
             dns: vec![],
+            stopped: Default::default(),
         }
     }
 
@@ -454,5 +466,15 @@ mod tests {
         assert!(view.rows[1]
             .1
             .ends_with(&texts.row_dns.replace("{lanes}", "Ethernet")));
+    }
+
+    #[test]
+    fn a_site_on_a_stopped_connection_is_not_called_reachable() {
+        let texts = Language::Tr.texts().site;
+        let mut report = report("one.example", vec![to("192.0.2.1", Some("v"), true)]);
+        report.stopped.insert("v".into());
+        let view = site_view(&profile(), &report, texts);
+        assert_eq!(view.title, "Açılmaz: VINN durduruldu");
+        assert!(view.rows[0].1.starts_with("VINN (durduruldu)"), "{view:?}");
     }
 }

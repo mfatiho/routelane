@@ -113,6 +113,7 @@ pub fn routed_rule_count(profile: &Profile, lane_id: &LaneId) -> usize {
 
 pub fn delete_lane(profile: &mut Profile, lane_id: &LaneId) {
     profile.lanes.retain(|lane| &lane.id != lane_id);
+    profile.routing.quota_stop.remove(lane_id);
     profile
         .rules
         .retain(|rule| !matches!(&rule.action, RuleAction::Route(target) if target == lane_id));

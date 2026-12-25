@@ -40,7 +40,8 @@ struct DbusHelper {
 
 /// Runtime authority interface. Activation and restore are authorized per
 /// call; automatic refresh has no method here at all. `extend_addresses` asks
-/// nothing: the authorized profile has to allow it.
+/// nothing: the authorized profile has to allow it. The same holds for
+/// `set_stopped_connections`.
 struct DbusHelper2 {
     core: Arc<HelperCore>,
     authorizer: SystemPolkitAuthorizer,
@@ -88,14 +89,9 @@ impl DbusHelper2 {
             .caller_uid(header.sender().map(|sender| sender.as_str()))
             .await?;
         let caller = self.core.caller_turn(uid).await;
-        let started = self.started;
         let result = self
             .core
-            .extend_addresses(extension_json, &caller, move || {
-                capture_system_topology()
-                    .map(|snapshot| (snapshot, started.elapsed()))
-                    .map_err(|error| error.to_string())
-            })
+            .extend_addresses(extension_json, &caller, self.observation())
             .await;
         match result {
             Ok(response) => {
@@ -104,15 +100,29 @@ impl DbusHelper2 {
                 }
                 serialize_response(&response)
             }
-            Err(error) => {
-                // A refused caller or request changed nothing to recover from.
-                // A full channel already holds a wake-up.
-                if matches!(error, ServiceError::Backend(_)) {
-                    let _ = self.monitor.try_send(MonitorEvent::Changed);
-                }
-                Err(to_fdo_error(error))
-            }
+            Err(error) => Err(self.failed_adjustment(error)),
         }
+    }
+
+    async fn set_stopped_connections(
+        &self,
+        request_json: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<String> {
+        let uid = self
+            .caller_uid(header.sender().map(|sender| sender.as_str()))
+            .await?;
+        let caller = self.core.caller_turn(uid).await;
+        let (status, changed) = self
+            .core
+            .set_stopped_connections(request_json, &caller, self.observation())
+            .await
+            .map_err(|error| self.failed_adjustment(error))?;
+        if changed {
+            announce(&emitter, &status).await;
+        }
+        serialize_response(&status)
     }
 
     async fn restore_runtime(
@@ -191,6 +201,28 @@ impl DbusHelper2 {
             .map_err(to_fdo_error)?;
         announce(&emitter, &response.status).await;
         serialize_response(&response)
+    }
+
+    /// What a change without an authorization is checked against.
+    fn observation(
+        &self,
+    ) -> impl FnOnce() -> Result<(TopologySnapshot, std::time::Duration), String> + Send + 'static
+    {
+        let started = self.started;
+        move || {
+            capture_system_topology()
+                .map(|snapshot| (snapshot, started.elapsed()))
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    fn failed_adjustment(&self, error: ServiceError) -> zbus::fdo::Error {
+        // A refused caller or request changed nothing to recover from. A full
+        // channel already holds a wake-up.
+        if matches!(error, ServiceError::Backend(_)) {
+            let _ = self.monitor.try_send(MonitorEvent::Changed);
+        }
+        to_fdo_error(error)
     }
 
     async fn caller_uid(&self, sender: Option<&str>) -> zbus::fdo::Result<u32> {
@@ -620,6 +652,11 @@ enum RootIntegrationRequest {
         uid: u32,
         now_ms: u64,
     },
+    SetStoppedConnections {
+        request_json: String,
+        uid: u32,
+        now_ms: u64,
+    },
     Exit,
 }
 
@@ -762,6 +799,23 @@ async fn run_root_integration_stdio() -> Result<(), Box<dyn std::error::Error>> 
                 )
                 .await
                 .map(|response| serde_json::json!({"ok": response}))
+                .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()})),
+            Ok(RootIntegrationRequest::SetStoppedConnections {
+                request_json,
+                uid,
+                now_ms,
+            }) => service
+                .set_stopped_connections(
+                    &request_json,
+                    &service.caller_turn(uid).await,
+                    move || {
+                        capture_system_topology()
+                            .map(|snapshot| (snapshot, std::time::Duration::from_millis(now_ms)))
+                            .map_err(|error| error.to_string())
+                    },
+                )
+                .await
+                .map(|(status, _)| serde_json::json!({"ok": status}))
                 .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()})),
             Ok(RootIntegrationRequest::Exit) => break,
             Err(error) => serde_json::json!({"error": format!("invalid request: {error}")}),

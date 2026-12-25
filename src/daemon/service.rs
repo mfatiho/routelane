@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::IpAddr;
@@ -18,8 +18,8 @@ use crate::backend::{
     rule_connection, AddressExtension, AddressExtensionResponse, AppliedKernelState, ApplyResponse,
     CleanupResponse, DestinationExit, InspectResponse, KernelPlan, OrphanRecoveryResponse,
     PlanError, PlanHash, PrimarySelector, ResolutionSnapshot, RestoreResponse, RoutingPreview,
-    RuntimeActivation, RuntimeApplyResponse, RuntimePhase, RuntimeStatus, TopologySnapshot,
-    RUNTIME_PROTOCOL_VERSION,
+    RuntimeActivation, RuntimeApplyResponse, RuntimePhase, RuntimeStatus, StopRequest,
+    TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
 };
 use crate::dns::{
     links,
@@ -45,7 +45,7 @@ use super::DaemonState;
 use crate::config::Language;
 use crate::usage::{
     events::EventKind,
-    notify::{quota_notification, Notifier, SessionNotifier},
+    notify::{quota_notification, quota_stop_notification, Notifier, SessionNotifier},
     UsageService,
 };
 
@@ -213,6 +213,14 @@ pub trait PrivilegedHelperClient: Send + Sync {
     ) -> Result<AddressExtensionResponse, DaemonError> {
         Err(DaemonError::protocol_mismatch())
     }
+    /// Stops connections that the armed policy allows to stop, or opens them.
+    /// Asks for no authorization.
+    async fn set_stopped_connections(
+        &self,
+        _request: &StopRequest,
+    ) -> Result<RuntimeStatus, DaemonError> {
+        Err(DaemonError::protocol_mismatch())
+    }
     async fn restore_runtime(&self, _receipt: &str) -> Result<RuntimeStatus, DaemonError> {
         Err(DaemonError::protocol_mismatch())
     }
@@ -249,6 +257,8 @@ where
     events: broadcast::Sender<DaemonEvent>,
     usage: Option<Arc<UsageService>>,
     notifier: Arc<dyn Notifier>,
+    /// Why the last change of the stopped connections failed.
+    stop_failure: Mutex<Option<String>>,
 }
 
 impl<T, R, H, C> DaemonService<T, R, H, C>
@@ -275,6 +285,7 @@ where
             events,
             usage: None,
             notifier: Arc::new(SessionNotifier),
+            stop_failure: Mutex::default(),
         })
     }
 
@@ -311,6 +322,7 @@ where
             DaemonRequest::SetQuota { lane_id, quota } => {
                 self.require_usage_lane(&lane_id).await?;
                 usage.set_quota(&lane_id, quota)?;
+                usage.request_sample();
                 Ok(DaemonResult::QuotaSaved)
             }
             DaemonRequest::CorrectUsage {
@@ -320,6 +332,7 @@ where
                 self.require_usage_lane(&lane_id).await?;
                 let crossings = usage.correct(&lane_id, used_bytes)?;
                 self.quota_crossings(crossings).await;
+                usage.request_sample();
                 Ok(DaemonResult::QuotaSaved)
             }
             DaemonRequest::ListEvents { category } => {
@@ -366,6 +379,85 @@ where
         if let Some(usage) = &self.usage {
             let lanes = self.usage_lanes().await;
             self.quota_crossings(usage.tick(&lanes)).await;
+            self.follow_quota_stops(usage).await;
+        }
+    }
+
+    /// Stops the connections whose quota is used up, and opens them again,
+    /// where the armed policy allows that. A failure is tried again at the
+    /// next sample, which then comes soon.
+    async fn follow_quota_stops(&self, usage: &UsageService) {
+        let Some((allowed, stopped)) = self.stoppable_connections().await else {
+            usage.watch_stops(BTreeSet::new(), false);
+            return;
+        };
+        let wanted = usage.exhausted(&allowed);
+        if wanted != stopped {
+            self.change_stopped_connections(usage, &wanted).await;
+        }
+        let stopped = match self.stoppable_connections().await {
+            Some((_, stopped)) => stopped,
+            None => stopped,
+        };
+        usage.watch_stops(&allowed - &stopped, wanted != stopped);
+    }
+
+    /// The connections that the armed policy allows to stop, and those that
+    /// are stopped.
+    async fn stoppable_connections(&self) -> Option<(BTreeSet<LaneId>, BTreeSet<LaneId>)> {
+        let state = self.state.lock().await;
+        let allowed = &state.applied_profile.as_ref()?.routing.quota_stop;
+        (!allowed.is_empty() && state.primary.phase == RuntimePhase::Armed)
+            .then(|| (allowed.clone(), state.primary.stopped.clone()))
+    }
+
+    async fn change_stopped_connections(&self, usage: &UsageService, wanted: &BTreeSet<LaneId>) {
+        let _mutation = self.mutation.lock().await;
+        // Another operation may have finished while this one waited.
+        let Some((allowed, before)) = self.stoppable_connections().await else {
+            return;
+        };
+        if !wanted.is_subset(&allowed) || *wanted == before {
+            return;
+        }
+        let request = StopRequest {
+            protocol_version: RUNTIME_PROTOCOL_VERSION,
+            expected_generation: self.state.lock().await.generation,
+            stopped: wanted.clone(),
+        };
+        let result = self.helper.set_stopped_connections(&request).await;
+        let failure = result.as_ref().err().map(ToString::to_string);
+        {
+            // Tried every two seconds: say each reason once.
+            let mut last = self.stop_failure.lock().await;
+            if let Some(failure) = failure.as_ref().filter(|_| *last != failure) {
+                eprintln!("routelane daemon could not change the stopped connections: {failure}");
+            }
+            *last = failure;
+        }
+        if result.is_err() {
+            return;
+        }
+        self.follow_runtime_locked(None).await;
+        let lanes = self.usage_lanes().await;
+        for lane in lanes {
+            let stopped = wanted.contains(&lane.id);
+            if stopped == before.contains(&lane.id) {
+                continue;
+            }
+            let lane_id = lane.id.clone();
+            self.record_usage(if stopped {
+                EventKind::QuotaStopped { lane_id }
+            } else {
+                EventKind::QuotaReopened { lane_id }
+            })
+            .await;
+            // Also with an open window: a dead connection needs its reason.
+            let reset = usage.next_reset(&lane.id);
+            self.notifier.notify(
+                "RouteLane",
+                &quota_stop_notification(&lane.name, stopped, reset, self.config.language()),
+            );
         }
     }
 
@@ -837,6 +929,7 @@ where
             active: plan.is_some(),
             addresses,
             dns,
+            stopped: self.state.lock().await.primary.stopped.clone(),
         })
     }
 
@@ -934,6 +1027,7 @@ where
             Ok(_) => {
                 if let Some(usage) = &self.usage {
                     usage.reset_runtime();
+                    usage.request_sample();
                 }
                 self.record_usage(EventKind::ProfileApplied {
                     profile: profile.name.clone(),
@@ -1410,6 +1504,9 @@ where
             primary: state.primary.clone(),
         });
         drop(state);
+        if let Some(usage) = &self.usage {
+            usage.request_sample();
+        }
         for event in runtime_events {
             self.record_usage(event).await;
         }
@@ -2282,6 +2379,22 @@ impl PrivilegedHelperClient for SystemPrivilegedHelperClient {
             .map_err(|error| runtime_call_error("ExtendAddresses", error))?;
         serde_json::from_str(&response_json).map_err(|error| {
             DaemonError::helper(format!("decode ExtendAddresses response: {error}"))
+        })
+    }
+
+    async fn set_stopped_connections(
+        &self,
+        request: &StopRequest,
+    ) -> Result<RuntimeStatus, DaemonError> {
+        let request_json = serde_json::to_string(request)
+            .map_err(|error| DaemonError::helper(format!("encode stops: {error}")))?;
+        let proxy = self.runtime_proxy().await?;
+        let response_json: String = proxy
+            .call("SetStoppedConnections", &(request_json.as_str(),))
+            .await
+            .map_err(|error| runtime_call_error("SetStoppedConnections", error))?;
+        serde_json::from_str(&response_json).map_err(|error| {
+            DaemonError::helper(format!("decode SetStoppedConnections response: {error}"))
         })
     }
 

@@ -21,6 +21,7 @@ fn profile() -> Profile {
             automatic_failover: true,
             automatic_addresses: false,
             rule_dns: false,
+            quota_stop: Default::default(),
         },
         lanes: [("ethernet", "eth0"), ("vinn", "usb0")]
             .into_iter()
@@ -264,6 +265,7 @@ fn default_lane_id_is_not_a_role() {
         automatic_failover: true,
         automatic_addresses: false,
         rule_dns: false,
+        quota_stop: Default::default(),
     };
     let t = topology_case(true, true, true, true, "eth0", 3);
     let mut selector = PrimarySelector::new(&p, &t);

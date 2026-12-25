@@ -17,6 +17,7 @@ pub fn profile() -> Profile {
             automatic_failover: true,
             automatic_addresses: false,
             rule_dns: false,
+            quota_stop: Default::default(),
         },
         lanes: [("ethernet", "eth0"), ("vinn", "usb0")]
             .into_iter()

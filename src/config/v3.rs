@@ -54,6 +54,7 @@ impl From<ProfileV3> for Profile {
                 automatic_failover: old.routing.automatic_failover,
                 automatic_addresses: false,
                 rule_dns: false,
+                quota_stop: Default::default(),
             },
         }
     }

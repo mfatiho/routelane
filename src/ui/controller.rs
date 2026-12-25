@@ -682,6 +682,7 @@ mod tests {
                 active: true,
                 addresses: vec![],
                 dns: vec![],
+                stopped: Default::default(),
             };
             controller.receive(DaemonToUi::Response {
                 epoch: 1,
@@ -745,6 +746,8 @@ mod tests {
                 limit_bytes: 20_000_000_000,
                 reset_day: 1,
                 warn_percent: 80,
+                stop_percent: routelane::usage::quota::DEFAULT_STOP_PERCENT,
+                use_anyway: None,
             };
             for fail in [true, false] {
                 let done = outcomes.clone();

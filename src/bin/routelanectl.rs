@@ -168,6 +168,12 @@ fn acknowledgement_reasons(
             ));
         }
     }
+    if !profile.routing.quota_stop.is_empty() {
+        reasons.push(format!(
+            "quota stop cuts everything these connections send to the internet, open transfers too, when their quota is nearly used up: {}",
+            lane_ids(&profile.routing.quota_stop)
+        ));
+    }
     let total = preview.warnings.len();
     for warning in preview.warnings.iter().take(LISTED_WARNINGS) {
         reasons.push(match warning {
@@ -359,7 +365,9 @@ fn format_result(result: DaemonResult, output: OutputFormat) -> Result<String, C
                 .as_ref()
                 .map(|id| id.as_str())
                 .unwrap_or("-"),
-            primary_summary(&status.primary) + &uncovered_names(&status.primary)
+            primary_summary(&status.primary)
+                + &stopped_connections(&status.primary)
+                + &uncovered_names(&status.primary)
         ))),
         (OutputFormat::StatusJson, DaemonResult::Status(status)) => serde_json::to_string(&status)
             .map_err(|error| CliError::daemon(format!("IPC_JSON_ENCODE_FAILED: {error}"))),
@@ -386,6 +394,9 @@ fn destination_text(report: &DestinationReport) -> String {
     )];
     for address in &report.addresses {
         let exit = match &address.exit {
+            DestinationExit::Lane { lane_id, interface } if report.stopped.contains(lane_id) => {
+                &format!("{interface} (stopped)")
+            }
             DestinationExit::Lane { interface, .. } => interface.as_str(),
             DestinationExit::System => "system",
             DestinationExit::Local => "local",
@@ -440,6 +451,19 @@ fn primary_summary(primary: &routelane::backend::RuntimeStatus) -> String {
         family(&decision.preferred.v4, &decision.effective.v4),
         family(&decision.preferred.v6, &decision.effective.v6),
     )
+}
+
+fn lane_ids(lanes: &std::collections::BTreeSet<routelane::domain::LaneId>) -> String {
+    let ids = lanes.iter().map(|id| id.as_str()).collect::<Vec<_>>();
+    ids.join(", ")
+}
+
+/// The connections whose quota is nearly used up.
+fn stopped_connections(primary: &routelane::backend::RuntimeStatus) -> String {
+    if primary.stopped.is_empty() {
+        return String::new();
+    }
+    format!("\nquota_stop stopped={}", lane_ids(&primary.stopped))
 }
 
 /// One line per site whose name may be asked on another connection.

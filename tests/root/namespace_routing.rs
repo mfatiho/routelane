@@ -872,6 +872,7 @@ fn plan(
                 action: CompiledAction::Direct,
             },
         ],
+        stopped: vec![],
     }
 }
 

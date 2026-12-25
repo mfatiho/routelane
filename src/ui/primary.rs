@@ -68,6 +68,7 @@ pub fn validate_primary_draft(
         automatic_failover: draft.automatic_failover,
         automatic_addresses: profile.routing.automatic_addresses,
         rule_dns: profile.routing.rule_dns,
+        quota_stop: profile.routing.quota_stop.clone(),
     };
     validate_profile(&candidate)
         .map_err(|error| PrimaryEditError::Invalid(format!("{error:?}")))?;
@@ -190,6 +191,8 @@ pub enum ActivationReason {
     AutomaticAddresses,
     /// Site names join the system's DNS routing (`Profile::site_connections`).
     RuleDns(BTreeMap<Option<LaneId>, BTreeSet<String>>),
+    /// These connections stop when their quota is nearly used up.
+    QuotaStop(BTreeSet<LaneId>),
     Warning(RoutingWarning),
 }
 
@@ -213,6 +216,11 @@ pub fn activation_reasons(
         if !connections.is_empty() {
             reasons.push(ActivationReason::RuleDns(connections));
         }
+    }
+    if !profile.routing.quota_stop.is_empty() {
+        reasons.push(ActivationReason::QuotaStop(
+            profile.routing.quota_stop.clone(),
+        ));
     }
     reasons.extend(
         preview
@@ -579,5 +587,24 @@ mod tests {
         );
         let edited = validate_primary_draft(&current, &PrimaryDraft::of(&current)).unwrap();
         assert!(edited.routing.rule_dns);
+    }
+
+    #[test]
+    fn a_quota_stop_is_disclosed_and_goes_with_its_connection() {
+        let mut current = profile();
+        current.routing.quota_stop.insert("vinn".into());
+        let preview = RoutingPreview {
+            policy_hash: routelane::backend::policy_hash(
+                &current,
+                &routelane::backend::ResolutionSnapshot::empty(),
+            ),
+            warnings: vec![],
+        };
+        assert_eq!(
+            activation_reasons(&current, false, &preview),
+            [ActivationReason::QuotaStop(["vinn".into()].into())]
+        );
+        let without = delete_candidate(&current, &"vinn".into()).unwrap();
+        assert!(without.routing.quota_stop.is_empty());
     }
 }

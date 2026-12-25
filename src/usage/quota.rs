@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::calendar::{period_start, LocalDate};
 use crate::domain::LaneId;
 
 pub const QUOTA_SETTINGS_VERSION: u32 = 1;
@@ -14,6 +15,26 @@ pub struct LaneQuota {
     pub limit_bytes: u64,
     pub reset_day: u8,
     pub warn_percent: u8,
+    /// Where a connection that may be stopped is stopped. Below 100, because
+    /// the operator's own count can differ.
+    #[serde(
+        default = "default_stop_percent",
+        skip_serializing_if = "is_default_stop_percent"
+    )]
+    pub stop_percent: u8,
+    /// First day of the period in which the user chose to go on regardless.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_anyway: Option<LocalDate>,
+}
+
+pub const DEFAULT_STOP_PERCENT: u8 = 95;
+
+fn default_stop_percent() -> u8 {
+    DEFAULT_STOP_PERCENT
+}
+
+fn is_default_stop_percent(percent: &u8) -> bool {
+    *percent == DEFAULT_STOP_PERCENT
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +42,7 @@ pub enum QuotaError {
     LimitTooSmall,
     InvalidResetDay,
     InvalidWarnPercent,
+    InvalidStopPercent,
 }
 
 impl std::fmt::Display for QuotaError {
@@ -29,6 +51,7 @@ impl std::fmt::Display for QuotaError {
             Self::LimitTooSmall => "quota limit must be at least 100000000 bytes",
             Self::InvalidResetDay => "reset day must be between 1 and 31",
             Self::InvalidWarnPercent => "warning percent must be between 1 and 99",
+            Self::InvalidStopPercent => "stop percent must be between 50 and 100",
         })
     }
 }
@@ -45,7 +68,21 @@ impl LaneQuota {
         if !(1..=99).contains(&self.warn_percent) {
             return Err(QuotaError::InvalidWarnPercent);
         }
+        if !(50..=100).contains(&self.stop_percent) {
+            return Err(QuotaError::InvalidStopPercent);
+        }
         Ok(())
+    }
+
+    /// Bytes left until the connection has to stop; `None` when it does not
+    /// have to in this period.
+    pub fn left_before_stop(&self, used: u64, today: LocalDate) -> Option<u64> {
+        if !self.enabled || self.use_anyway == Some(period_start(today, self.reset_day)) {
+            return None;
+        }
+        // Whole percents of a large limit still count single bytes.
+        let stop = (u128::from(self.limit_bytes) * u128::from(self.stop_percent)).div_ceil(100);
+        Some(u64::try_from(stop.saturating_sub(u128::from(used))).unwrap_or(u64::MAX))
     }
 }
 
@@ -108,6 +145,8 @@ mod tests {
             limit_bytes: 20_000_000_000,
             reset_day: 1,
             warn_percent: 80,
+            stop_percent: DEFAULT_STOP_PERCENT,
+            use_anyway: None,
         };
         assert!(ok.validate().is_ok());
         for bad in [
@@ -122,6 +161,14 @@ mod tests {
             },
             LaneQuota {
                 warn_percent: 100,
+                ..ok
+            },
+            LaneQuota {
+                stop_percent: 49,
+                ..ok
+            },
+            LaneQuota {
+                stop_percent: 101,
                 ..ok
             },
             LaneQuota {
@@ -143,5 +190,45 @@ mod tests {
         }
         .validate()
         .is_ok());
+    }
+
+    #[test]
+    fn the_stop_point_leaves_a_margin_and_can_be_lifted_for_one_period() {
+        let quota = LaneQuota {
+            enabled: true,
+            limit_bytes: 20_000_000_000,
+            reset_day: 1,
+            warn_percent: 80,
+            stop_percent: 95,
+            use_anyway: None,
+        };
+        let day = |text| LocalDate::parse(text).unwrap();
+        let today = day("2026-12-25");
+        assert_eq!(
+            quota.left_before_stop(14_600_000_000, today),
+            Some(4_400_000_000)
+        );
+        assert_eq!(quota.left_before_stop(18_999_999_999, today), Some(1));
+        assert_eq!(quota.left_before_stop(19_000_000_000, today), Some(0));
+        assert_eq!(quota.left_before_stop(u64::MAX, today), Some(0));
+        let lifted = LaneQuota {
+            use_anyway: Some(day("2026-12-01")),
+            ..quota.clone()
+        };
+        assert_eq!(lifted.left_before_stop(u64::MAX, today), None);
+        // The next period does not remember it.
+        assert_eq!(
+            lifted.left_before_stop(19_000_000_000, day("2027-01-01")),
+            Some(0)
+        );
+        let off = LaneQuota {
+            enabled: false,
+            ..quota.clone()
+        };
+        assert_eq!(off.left_before_stop(u64::MAX, today), None);
+        // Settings that do not use it stay as they were.
+        let json = serde_json::to_string(&quota).unwrap();
+        assert!(!json.contains("stop_percent") && !json.contains("use_anyway"));
+        assert_eq!(serde_json::from_str::<LaneQuota>(&json).unwrap(), quota);
     }
 }

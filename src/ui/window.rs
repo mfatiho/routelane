@@ -399,6 +399,15 @@ impl WindowUi {
                 ActivationReason::Migrated => texts.impact_migrated.to_owned(),
                 ActivationReason::UsePrimary => texts.impact_use_primary.to_owned(),
                 ActivationReason::AutomaticAddresses => texts.impact_automatic_addresses.to_owned(),
+                ActivationReason::QuotaStop(lanes) => {
+                    let names = lanes
+                        .iter()
+                        .map(|id| lane_name(&candidate, id))
+                        .collect::<Vec<_>>();
+                    texts
+                        .impact_quota_stop
+                        .replace("{lanes}", &names.join(", "))
+                }
                 ActivationReason::RuleDns(connections) => {
                     let lines = connections.iter().map(|(lane, sites)| {
                         let sites = sites.iter().map(String::as_str).collect::<Vec<_>>();
@@ -449,6 +458,36 @@ impl WindowUi {
                 }
             }),
         );
+    }
+
+    /// Opens a connection that its quota stopped, until the quota renews.
+    fn use_anyway(&self, lane_id: &routelane::domain::LaneId) {
+        let quota = {
+            let profile = self.profile.borrow();
+            let session = self.controller.session();
+            let lane = profile.lanes.iter().find(|lane| &lane.id == lane_id);
+            lane.and_then(|lane| session.lane_usage(lane))
+                .and_then(|usage| usage.quota.as_ref())
+                .map(|quota| routelane::usage::quota::LaneQuota {
+                    use_anyway: Some(quota.period_start),
+                    ..quota.settings.clone()
+                })
+        };
+        let (toast, failed) = (self.toast.clone(), self.texts.ux.request_failed);
+        let sent = quota.is_some()
+            && self.controller.save_quota(
+                lane_id.clone(),
+                quota,
+                None,
+                Box::new(move |result| {
+                    if result.is_err() {
+                        toast.add_toast(&adw::Toast::new(failed));
+                    }
+                }),
+            );
+        if !sent {
+            self.toast.add_toast(&adw::Toast::new(failed));
+        }
     }
 
     /// Saves and applies the previewed draft; a stale preview sends nothing.
@@ -1490,6 +1529,12 @@ fn build_window_with_repository(
         }
     }));
     let weak = Rc::downgrade(&ui);
+    ui.overview.set_on_use_anyway(Rc::new(move |lane_id| {
+        if let Some(ui) = weak.upgrade() {
+            ui.use_anyway(lane_id);
+        }
+    }));
+    let weak = Rc::downgrade(&ui);
     ui.shell.stack.connect_visible_child_name_notify(move |_| {
         if let Some(ui) = weak.upgrade() {
             if ui.shell.section() == Section::Events {
@@ -1572,6 +1617,13 @@ fn build_window_with_repository(
         };
         let weak = Rc::downgrade(&ui);
         let edit_id: routelane::domain::LaneId = id.as_str().into();
+        let save_ui = weak.clone();
+        let save: Rc<dyn Fn(Profile) -> bool> = Rc::new(move |candidate| {
+            save_ui
+                .upgrade()
+                .is_some_and(|ui| ui.save_profile(candidate))
+        });
+        let edit_save = save.clone();
         let edit = Rc::new(move || {
             let Some(ui) = weak.upgrade() else {
                 return;
@@ -1579,20 +1631,23 @@ fn build_window_with_repository(
             let Some(window) = ui.window.upgrade() else {
                 return;
             };
-            let save_ui = Rc::downgrade(&ui);
             crate::ui::connections::open_connection_editor(
                 &window,
                 texts,
                 ui.profile.clone(),
                 Some(edit_id.clone()),
-                Rc::new(move |candidate| {
-                    save_ui
-                        .upgrade()
-                        .is_some_and(|ui| ui.save_profile(candidate))
-                }),
+                edit_save.clone(),
             );
         });
-        crate::ui::lane_detail::open(&window, texts, lane, ui.controller.clone(), edit);
+        crate::ui::lane_detail::open(
+            &window,
+            texts,
+            lane,
+            ui.controller.clone(),
+            ui.profile.clone(),
+            save,
+            edit,
+        );
     });
     window.add_action(&show_lane);
     // Match usage's thirty-second background cadence. EventRecorded also refreshes immediately.
@@ -1918,6 +1973,7 @@ pub(crate) mod tests {
                         host: "files.example.org".into(),
                         active: true,
                         addresses: vec![address("192.0.2.1"), address("2001:db8::1")],
+                        stopped: Default::default(),
                         dns: [("eth0", "192.0.2.1"), ("wwan0", "198.51.100.1")]
                             .map(|(interface, answer)| routelane::ipc::LaneAnswer {
                                 lane_id: interface.into(),
@@ -2913,6 +2969,7 @@ pub(crate) mod tests {
                             profile_id: app_profile.id.clone(),
                             lanes: vec![],
                             rules: vec![],
+                            stopped: vec![],
                         }
                         .content_hash(),
                     }),
@@ -3406,6 +3463,8 @@ pub(crate) mod tests {
                 limit_bytes: 20_000_000_000,
                 reset_day: 1,
                 warn_percent: 80,
+                stop_percent: routelane::usage::quota::DEFAULT_STOP_PERCENT,
+                use_anyway: None,
             },
             period_start: LocalDate::parse("2026-11-01").unwrap(),
             next_reset: LocalDate::parse("2026-12-01").unwrap(),
@@ -3985,9 +4044,9 @@ pub(crate) mod tests {
                     limit: 20_000_000_000,
                 },
                 if tr {
-                    "VINN kotası doldu — trafik kesilmedi; operatörünüz ek ücret alabilir."
+                    "VINN kotası doldu — operatörünüz ek ücret alabilir."
                 } else {
-                    "VINN quota is full — traffic was not stopped; your operator may charge extra."
+                    "VINN quota is full — your operator may charge extra."
                 },
             ),
         ] {
@@ -4180,6 +4239,8 @@ pub(crate) mod tests {
                             limit_bytes: 20_000_000_000,
                             reset_day: 1,
                             warn_percent: 80,
+                            stop_percent: routelane::usage::quota::DEFAULT_STOP_PERCENT,
+                            use_anyway: None,
                         },
                         period_start: date("2026-11-01"),
                         next_reset: date("2026-12-01"),
@@ -4491,7 +4552,9 @@ pub(crate) mod tests {
                     enabled: true,
                     limit_bytes: 25_000_000_000,
                     reset_day: 1,
-                    warn_percent: 80
+                    warn_percent: 80,
+                    stop_percent: routelane::usage::quota::DEFAULT_STOP_PERCENT,
+                    use_anyway: None,
                 })
             }
         );
@@ -4623,7 +4686,96 @@ pub(crate) mod tests {
             })
             .unwrap();
         wait_for(|| !dialog.is_visible());
+        while requests.try_recv().is_ok() {}
+        // Allowing the stop saves the quota first, then the profile.
+        let dialog = open_quota();
+        let switch = |name| {
+            find_named(dialog.upcast_ref(), name)
+                .unwrap()
+                .downcast::<gtk::Switch>()
+                .unwrap()
+        };
+        assert!(!switch("quota-stop").is_active());
+        assert!(!spin(&dialog, "quota-stop-percent").is_sensitive());
+        assert!(find_named(dialog.upcast_ref(), "quota-anyway").is_none());
+        switch("quota-stop").set_active(true);
+        drain();
+        spin(&dialog, "quota-stop-percent").set_value(90.0);
+        screenshot(&dialog, &format!("quota-stop-{tag}.png"));
+        find_named(dialog.upcast_ref(), "quota-save")
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        let saved = next_request(&requests);
+        assert!(matches!(
+            &saved.request,
+            DaemonRequest::SetQuota { quota: Some(quota), .. } if quota.stop_percent == 90
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        events
+            .try_send(DaemonToUi::Response {
+                epoch: 1,
+                response: DaemonResponse::success(saved.request_id, DaemonResult::QuotaSaved),
+            })
+            .unwrap();
+        wait_for(|| !dialog.is_visible());
+        wait_for(|| {
+            String::from_utf8(std::fs::read(&path).unwrap())
+                .unwrap()
+                .split_whitespace()
+                .collect::<String>()
+                .contains("\"quota_stop\":[\"vinn\"]")
+        });
         detail.destroy();
+        drain();
+        while requests.try_recv().is_ok() {}
+        // A stopped connection is named on Overview and can be opened there.
+        let applied = LAST_UI.with(|slot| {
+            let ui = slot.borrow().upgrade().unwrap();
+            let id = ui.profile.borrow().id.clone();
+            ui.shell.select(Section::Overview);
+            id
+        });
+        let mut primary = routelane::backend::RuntimeStatus::default();
+        primary.stopped.insert("vinn".into());
+        events
+            .try_send(DaemonToUi::Snapshot {
+                epoch: 1,
+                status: DaemonStatus {
+                    generation: 1,
+                    event_sequence: 1,
+                    health: HealthReport::inactive(),
+                    desired_profile_id: Some(applied.clone()),
+                    applied_profile_id: Some(applied),
+                    last_error: None,
+                    primary,
+                },
+                profiles: vec![],
+            })
+            .unwrap();
+        wait_for(|| find_named(window.upcast_ref(), "overview-use-anyway").is_some());
+        drain();
+        screenshot(&window, &format!("overview-stopped-{tag}.png"));
+        find_named(window.upcast_ref(), "overview-use-anyway")
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        drain();
+        let sent = std::iter::from_fn(|| requests.try_recv().ok())
+            .filter_map(|message| match message {
+                UiToDaemon::Request(request) => Some(request.request),
+                _ => None,
+            })
+            .filter_map(|request| match request {
+                DaemonRequest::SetQuota { lane_id, quota } => Some((lane_id, quota?)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0.as_str(), "vinn");
+        assert!(sent[0].1.use_anyway.is_some());
         window.destroy();
         drain();
     }
@@ -5006,6 +5158,15 @@ pub(crate) mod tests {
                     switch.set_active(true);
                     drain();
                     wait_for(|| saved(name));
+                    // The file is there before the answer; until then the next
+                    // change is refused.
+                    wait_for(|| {
+                        LAST_UI.with(|slot| {
+                            let ui = slot.borrow().upgrade().unwrap();
+                            let busy = ui.controller.session().is_busy();
+                            !busy
+                        })
+                    });
                     wait_for(|| switch.is_active());
                 }
             }

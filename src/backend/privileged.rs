@@ -25,7 +25,7 @@ use super::legacy_journal::{legacy_nft_fingerprint, LegacyJournalV1};
 use super::legacy_journal_v2::{LegacyJournalV2, LegacyPlanV2};
 use super::runtime::{
     policy_hash, restrict_to_grant, RuntimeActivation, RuntimeApplyResponse, RuntimeEnvironment,
-    RuntimeGrant, RuntimePhase, RuntimeRecord, RuntimeRestoreReceipt, RuntimeStatus,
+    RuntimeGrant, RuntimePhase, RuntimeRecord, RuntimeRestoreReceipt, RuntimeStatus, StopRequest,
     RUNTIME_PROTOCOL_VERSION,
 };
 use super::transaction::restore_plan as restore_kernel_plan;
@@ -835,6 +835,8 @@ pub struct CommandPrivilegedBackend<E, S = InMemoryAppliedStateStore> {
     /// Process-local: when the next address extension may commit, and the wait
     /// that a failure doubles.
     extension_held_back: Option<(Duration, Duration)>,
+    /// The same for a change of the stopped connections.
+    stop_held_back: Option<(Duration, Duration)>,
     /// Absent where the backend must not touch the computer's DNS settings.
     rule_dns: Option<super::rule_dns::RuleDns>,
 }
@@ -868,6 +870,9 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 /// Distance between address extensions; a failed one waits twice as long, and
 /// longer after each further failure.
 const EXTENSION_WAIT: Duration = Duration::from_secs(30);
+/// Distance between changes of the stopped connections; a failed one waits
+/// twice as long, up to `MAX_RETRY_WAIT`.
+const STOP_WAIT: Duration = Duration::from_secs(1);
 const MAX_EXTENSION_WAIT: Duration = Duration::from_secs(15 * 60);
 
 /// Used until a backend is given the kernel's boot/netns facts; a runtime
@@ -949,6 +954,7 @@ impl<E, S> CommandPrivilegedBackend<E, S> {
             runtime_loaded: false,
             recovery_held_back: None,
             extension_held_back: None,
+            stop_held_back: None,
             rule_dns: None,
         }
     }
@@ -1185,6 +1191,16 @@ where
         now: Duration,
     ) -> Result<AddressExtensionResponse, PrivilegedError> {
         self.extend_addresses_inner(extension, uid, topology, now)
+    }
+
+    fn set_stopped_connections(
+        &mut self,
+        request: &StopRequest,
+        uid: u32,
+        topology: &TopologySnapshot,
+        now: Duration,
+    ) -> Result<RuntimeStatus, PrivilegedError> {
+        self.set_stopped_connections_inner(request, uid, topology, now)
     }
 
     fn restore_runtime(&mut self, token: &str, uid: u32) -> Result<RuntimeStatus, PrivilegedError> {
@@ -1793,15 +1809,16 @@ where
         let previous_extras = self.committed_extras();
         let previous_settings = previous_extras.settings.clone();
         // Sites rotate addresses often; the guard would reject managed traffic
-        // for a moment each time. Only an extension of the same grant that
-        // leaves every route alone may skip it.
+        // for a moment each time. Only an extension or a stop under the same
+        // grant that leaves every route alone may skip it.
         let swap_rules = lost_unicast.is_empty()
             && previous
                 .as_ref()
                 .is_some_and(|state| state.plan().differs_only_in_rules(plan))
             && matches!(
                 (&previous_extras.runtime, &runtime),
-                (Some(old), Some(new)) if old.grant == new.grant && old.extended != new.extended
+                (Some(old), Some(new)) if old.grant == new.grant
+                    && (old.extended != new.extended || old.stopped != new.stopped)
             );
         preflight_plan(&mut self.executor, previous.as_ref(), plan)?;
         let pending_expectations = build_pending_expectations_from(
@@ -2260,7 +2277,8 @@ where
             (Err(error), _) | (_, Err(error)) => return Some(error.to_string()),
         }
         (policy_hash(&record.profile, &record.resolutions) != grant.policy_hash
-            || !super::address_extension::is_authorized(&record.profile, &record.extended))
+            || !super::address_extension::is_authorized(&record.profile, &record.extended)
+            || !record.stopped.is_subset(&record.profile.routing.quota_stop))
         .then(|| "runtime grant does not match its journaled policy".to_owned())
     }
 
@@ -2286,6 +2304,7 @@ where
                 failback_in_ms: runtime.failback_in_ms,
                 unmatched_traffic: Some(runtime.record.profile.routing.unmatched_traffic),
                 rule_dns: runtime.rule_dns.clone(),
+                stopped: runtime.record.stopped.clone(),
             },
         }
     }
@@ -2400,11 +2419,23 @@ where
         let current = self.current.as_ref().map(AppliedKernelState::plan);
         let mut previous_record = self.runtime.as_ref().map(|runtime| runtime.record.clone());
         let next_slot = previous_record.as_ref().map_or(0, |r| r.next_lane_slot);
+        // A used-up connection does not open for the moment until the caller
+        // asks again. Another user's stop is not theirs to inherit.
+        let stopped = previous_record
+            .as_ref()
+            .filter(|record| record.grant.owner_uid == uid)
+            .map(|record| {
+                (&record.stopped & &profile.routing.quota_stop)
+                    .into_iter()
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
         let plan = compile_runtime_plan(
             profile,
             &filtered,
             &topology.kernel_networks(),
             &activation.resolutions,
+            &stopped,
             &decision,
             generation + 1,
             current.map(|plan| (plan, next_slot)),
@@ -2432,6 +2463,7 @@ where
             profile: profile.clone(),
             resolutions: activation.resolutions.clone(),
             extended: super::ResolutionSnapshot::empty(),
+            stopped,
             decision,
             next_lane_slot,
         };
@@ -2584,6 +2616,7 @@ where
             &filtered,
             &topology.kernel_networks(),
             &runtime.record.routed_addresses(),
+            &runtime.record.stopped,
             &decision,
             current.generation + 1,
             Some((current.plan(), runtime.record.next_lane_slot)),
@@ -2665,41 +2698,14 @@ where
         topology: &TopologySnapshot,
         now: Duration,
     ) -> Result<AddressExtensionResponse, PrivilegedError> {
-        if extension.protocol_version != RUNTIME_PROTOCOL_VERSION {
-            return Err(PrivilegedError::new(format!(
-                "runtime protocol {} is not supported; expected {RUNTIME_PROTOCOL_VERSION}",
-                extension.protocol_version
-            )));
-        }
-        if !topology.is_observed() {
-            return Err(PrivilegedError::new(
-                "automatic addresses require observed kernel topology",
-            ));
-        }
-        self.ensure_inspection_ready()?;
-        self.load_runtime()?;
-        let generation = self.current.as_ref().map_or(0, |state| state.generation);
-        let ready = !self.journal_interrupted()? && !self.adopted_unproven;
-        let Some(mut runtime) = self
-            .runtime
-            .clone()
-            .filter(|runtime| ready && runtime.phase == RuntimePhase::Armed)
-        else {
-            return Err(PrivilegedError::new(
-                "automatic addresses need an armed, verified runtime",
-            ));
-        };
-        if runtime.record.grant.owner_uid != uid {
-            return Err(PrivilegedError::new(
-                "the armed policy belongs to another user",
-            ));
-        }
-        if extension.expected_generation != generation {
-            return Err(PrivilegedError::new(format!(
-                "automatic addresses expected generation {} but {generation} is applied",
-                extension.expected_generation
-            )));
-        }
+        let mut runtime = self.adjustable_runtime(
+            "automatic addresses",
+            extension.protocol_version,
+            extension.expected_generation,
+            uid,
+            topology,
+        )?;
+        let generation = extension.expected_generation;
         let admitted = super::address_extension::admit(
             &runtime.record.profile,
             &runtime.record.routed_addresses(),
@@ -2728,17 +2734,7 @@ where
                 .saturating_mul(2)
                 .min(MAX_EXTENSION_WAIT);
             self.extension_held_back = Some((now + wait, wait));
-            if self.journal_interrupted().unwrap_or(true) {
-                // The rollback did not complete either: recover as after a
-                // failed failover, on the policy that is still journaled.
-                let retry = self.hold_back_recovery(now).as_millis() as u64;
-                if let Some(armed) = self.runtime.as_mut() {
-                    armed.phase = RuntimePhase::Degraded;
-                    armed.last_error = Some(error.to_string());
-                    armed.selector = None;
-                    armed.failback_in_ms = Some(retry);
-                }
-            }
+            self.recover_failed_adjustment(&error, now);
             return Err(error);
         }
         // A rule that is off while its connection is away compiles to nothing:
@@ -2752,6 +2748,117 @@ where
             status: self.runtime_status_snapshot(),
             added: admitted,
         })
+    }
+
+    /// The armed policy of `uid` for a change that asks no authorization.
+    /// Refuses everything that is not exactly the state the caller knows.
+    fn adjustable_runtime(
+        &mut self,
+        change: &str,
+        protocol_version: u32,
+        expected_generation: u64,
+        uid: u32,
+        topology: &TopologySnapshot,
+    ) -> Result<ArmedRuntime, PrivilegedError> {
+        if protocol_version != RUNTIME_PROTOCOL_VERSION {
+            return Err(PrivilegedError::new(format!(
+                "runtime protocol {protocol_version} is not supported; expected {RUNTIME_PROTOCOL_VERSION}"
+            )));
+        }
+        if !topology.is_observed() {
+            return Err(PrivilegedError::new(format!(
+                "{change} require observed kernel topology"
+            )));
+        }
+        self.ensure_inspection_ready()?;
+        self.load_runtime()?;
+        let generation = self.current.as_ref().map_or(0, |state| state.generation);
+        let ready = !self.journal_interrupted()? && !self.adopted_unproven;
+        let Some(runtime) = self
+            .runtime
+            .clone()
+            .filter(|runtime| ready && runtime.phase == RuntimePhase::Armed)
+        else {
+            return Err(PrivilegedError::new(format!(
+                "{change} need an armed, verified runtime"
+            )));
+        };
+        if runtime.record.grant.owner_uid != uid {
+            return Err(PrivilegedError::new(
+                "the armed policy belongs to another user",
+            ));
+        }
+        if expected_generation != generation {
+            return Err(PrivilegedError::new(format!(
+                "{change} expected generation {expected_generation} but {generation} is applied"
+            )));
+        }
+        Ok(runtime)
+    }
+
+    /// If the rollback did not complete either: recover as after a failed
+    /// failover, on the policy that is still journaled.
+    fn recover_failed_adjustment(&mut self, error: &PrivilegedError, now: Duration) {
+        if !self.journal_interrupted().unwrap_or(true) {
+            return;
+        }
+        let retry = self.hold_back_recovery(now).as_millis() as u64;
+        if let Some(armed) = self.runtime.as_mut() {
+            armed.phase = RuntimePhase::Degraded;
+            armed.last_error = Some(error.to_string());
+            armed.selector = None;
+            armed.failback_in_ms = Some(retry);
+        }
+    }
+
+    /// Replaces the set of stopped connections within what the authorized
+    /// profile lists. Nothing else about the policy can change here.
+    fn set_stopped_connections_inner(
+        &mut self,
+        request: &StopRequest,
+        uid: u32,
+        topology: &TopologySnapshot,
+        now: Duration,
+    ) -> Result<RuntimeStatus, PrivilegedError> {
+        let mut runtime = self.adjustable_runtime(
+            "quota stops",
+            request.protocol_version,
+            request.expected_generation,
+            uid,
+            topology,
+        )?;
+        if !request
+            .stopped
+            .is_subset(&runtime.record.profile.routing.quota_stop)
+        {
+            return Err(PrivilegedError::new(
+                "the authorized profile does not allow stopping this connection",
+            ));
+        }
+        if request.stopped == runtime.record.stopped {
+            return Ok(self.runtime_status_snapshot());
+        }
+        if self.stop_held_back.is_some_and(|(at, _)| now < at) {
+            return Err(PrivilegedError::new(
+                "the last change of the stopped connections is too recent; try again later",
+            ));
+        }
+        runtime.record.stopped = request.stopped.clone();
+        // A failover that failed before is no reason to put off a stop.
+        runtime.held_back = None;
+        if let Err(error) = self.refresh_armed(&mut runtime, topology, now, false) {
+            let wait = self
+                .stop_held_back
+                .map_or(STOP_WAIT, |(_, wait)| wait)
+                .saturating_mul(2)
+                .min(MAX_RETRY_WAIT);
+            self.stop_held_back = Some((now + wait, wait));
+            self.recover_failed_adjustment(&error, now);
+            return Err(error);
+        }
+        self.stop_held_back = Some((now + STOP_WAIT, STOP_WAIT));
+        self.runtime = Some(runtime);
+        Ok(self.runtime_status_snapshot())
     }
 
     fn restore_runtime_inner(
@@ -2820,11 +2927,13 @@ fn slot_bound(plan: &KernelPlan) -> u32 {
 /// `topology` holds only granted interfaces, so no other one can become an
 /// exit. `kernel_networks` comes from all of them: `UsePrimary` must leave a
 /// connected bridge or LAN on the OS route even though it is no lane.
+#[allow(clippy::too_many_arguments)]
 fn compile_runtime_plan(
     profile: &crate::domain::Profile,
     topology: &TopologySnapshot,
     kernel_networks: &[ipnet::IpNet],
     resolutions: &super::ResolutionSnapshot,
+    stopped: &BTreeSet<LaneId>,
     decision: &super::PrimaryDecision,
     generation: u64,
     live: Option<(&KernelPlan, u32)>,
@@ -2844,6 +2953,24 @@ fn compile_runtime_plan(
         plan.local_networks.sort();
         plan.local_networks.dedup();
     }
+    plan.stopped = profile
+        .lanes
+        .iter()
+        .filter(|lane| stopped.contains(&lane.id))
+        .map(|lane| super::StoppedConnection {
+            lane: lane.id.clone(),
+            interface: lane.interface.as_str().to_owned(),
+            // Its own addresses' subnets only: a link route that a VPN added
+            // would exempt half of the internet.
+            local_networks: topology
+                .interface(lane.interface.as_str())
+                .into_iter()
+                .flat_map(|entry| entry.kernel_networks.iter().copied())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+        })
+        .collect();
     validate_privileged_plan(&plan)
         .map_err(|error| PrivilegedError::new(format!("runtime plan is invalid: {error}")))?;
     let encoded = serde_json::to_vec(&plan)
@@ -4657,6 +4784,7 @@ fn modern_owned_chain(chain: &serde_json::Value) -> bool {
     }
     let regular = name == "restore4"
         || name == "restore6"
+        || name == "quota_stop"
         || valid_state_chain_name(name)
         || name.strip_prefix(POLICY_SEAL_PREFIX).is_some_and(|digest| {
             digest.len() == 64
@@ -5387,6 +5515,7 @@ pub enum ValidationError {
     InvalidInterface(String),
     InvalidApplicationCgroup(String),
     UnknownMark(u32),
+    InvalidStop(LaneId),
 }
 
 impl fmt::Display for ValidationError {
@@ -5431,6 +5560,11 @@ impl fmt::Display for ValidationError {
                     "compiled rule refers to unknown mark {mark:#010x}"
                 )
             }
+            Self::InvalidStop(lane) => write!(
+                formatter,
+                "stopped connection {:?} is not a connection of the plan",
+                lane.as_str()
+            ),
         }
     }
 }
@@ -5483,6 +5617,17 @@ pub fn validate_privileged_plan(plan: &KernelPlan) -> Result<(), ValidationError
         }
         if !priorities.insert(lane.rule_priority) {
             return Err(ValidationError::DuplicatePriority(lane.rule_priority));
+        }
+    }
+
+    let mut stopped = BTreeSet::new();
+    for connection in &plan.stopped {
+        let planned = plan
+            .lanes
+            .iter()
+            .any(|lane| lane.id == connection.lane && lane.interface == connection.interface);
+        if !planned || !stopped.insert(&connection.lane) {
+            return Err(ValidationError::InvalidStop(connection.lane.clone()));
         }
     }
 
@@ -5695,6 +5840,7 @@ impl InspectResponse {
         if let Some(plan) = &mut self.applied_plan {
             let full = plan.content_hash();
             plan.rules.clear();
+            plan.stopped.clear();
             let shown = plan.content_hash();
             self.snapshot.rename_nft_plan(full, shown);
             self.plan_hash = self.plan_hash.map(|_| shown);
@@ -5707,6 +5853,7 @@ impl InspectResponse {
             *error = "details are visible to the user who enabled routing".to_owned();
         }
         self.runtime.rule_dns = None;
+        self.runtime.stopped.clear();
         self
     }
 
@@ -5822,6 +5969,18 @@ pub trait PrivilegedBackend: Send {
         _topology: &TopologySnapshot,
         _now: Duration,
     ) -> Result<AddressExtensionResponse, PrivilegedError> {
+        Err(PrivilegedError::new("runtime authority is not supported"))
+    }
+
+    /// Sets which connections of the armed policy are stopped. `uid` must own
+    /// the grant and the profile must list them; asks for no authorization.
+    fn set_stopped_connections(
+        &mut self,
+        _request: &StopRequest,
+        _uid: u32,
+        _topology: &TopologySnapshot,
+        _now: Duration,
+    ) -> Result<RuntimeStatus, PrivilegedError> {
         Err(PrivilegedError::new("runtime authority is not supported"))
     }
 
@@ -6035,8 +6194,8 @@ where
             .await
     }
 
-    /// Adds resolved addresses to the policy the caller already armed. The one
-    /// bus mutation without a Polkit question: the backend checks that `uid`
+    /// Adds resolved addresses to the policy the caller already armed, without
+    /// a Polkit question: the backend checks that `uid`
     /// owns the grant and that the authorized profile opted in.
     pub async fn extend_addresses(
         &self,
@@ -6044,12 +6203,7 @@ where
         caller: &CallerTurn,
         observe: impl FnOnce() -> Result<(TopologySnapshot, Duration), String> + Send + 'static,
     ) -> Result<AddressExtensionResponse, ServiceError> {
-        // Before the request is even parsed: only the grant's owner may ask.
-        let uid = caller.uid;
-        let owner = self.runtime_status().await?.grant;
-        if owner.is_none_or(|grant| grant.owner_uid != uid) {
-            return Err(ServiceError::Authorization(AuthorizationError::Denied));
-        }
+        let uid = self.grant_owner(caller).await?;
         if extension_json.len() > super::MAX_EXTENSION_JSON_BYTES {
             return Err(ServiceError::PlanTooLarge {
                 actual: extension_json.len(),
@@ -6063,6 +6217,43 @@ where
             backend.extend_addresses(&extension, uid, &topology, now)
         })
         .await
+    }
+
+    /// Stops connections of the policy the caller already armed, or opens them
+    /// again; the backend checks that the authorized profile lists them. Also
+    /// returns whether anything changed.
+    pub async fn set_stopped_connections(
+        &self,
+        request_json: &str,
+        caller: &CallerTurn,
+        observe: impl FnOnce() -> Result<(TopologySnapshot, Duration), String> + Send + 'static,
+    ) -> Result<(RuntimeStatus, bool), ServiceError> {
+        let uid = self.grant_owner(caller).await?;
+        if request_json.len() > super::MAX_STOP_JSON_BYTES {
+            return Err(ServiceError::PlanTooLarge {
+                actual: request_json.len(),
+                maximum: super::MAX_STOP_JSON_BYTES,
+            });
+        }
+        let request: StopRequest = serde_json::from_str(request_json)
+            .map_err(|error| ServiceError::InvalidPlanJson(error.to_string()))?;
+        self.run_backend(move |backend| {
+            let (topology, now) = observe().map_err(PrivilegedError::new)?;
+            let status = backend.set_stopped_connections(&request, uid, &topology, now)?;
+            let changed = status.generation != request.expected_generation;
+            Ok((status, changed))
+        })
+        .await
+    }
+
+    /// Before a request without a Polkit question is even parsed: only the
+    /// grant's owner may ask.
+    async fn grant_owner(&self, caller: &CallerTurn) -> Result<u32, ServiceError> {
+        let owner = self.runtime_status().await?.grant;
+        if owner.is_none_or(|grant| grant.owner_uid != caller.uid) {
+            return Err(ServiceError::Authorization(AuthorizationError::Denied));
+        }
+        Ok(caller.uid)
     }
 
     pub async fn restore_runtime(
@@ -6185,6 +6376,7 @@ mod tests {
                 target: CompiledTarget::Network("203.0.113.0/24".parse().unwrap()),
                 action: CompiledAction::Mark(MARK_BASE),
             }],
+            stopped: vec![],
         }
     }
 
@@ -10641,6 +10833,7 @@ mod tests {
                 automatic_failover: true,
                 automatic_addresses: false,
                 rule_dns: false,
+                quota_stop: Default::default(),
             },
             lanes: [("ethernet", "eth0"), ("vinn", "usb0")]
                 .into_iter()
@@ -11816,6 +12009,317 @@ mod tests {
             .unwrap();
         assert_eq!(status.phase, super::RuntimePhase::Armed);
         assert_eq!(site_targets(&mut restarted), ["203.0.113.1/32"]);
+    }
+
+    fn stop_request(generation: u64, lanes: &[&str]) -> super::StopRequest {
+        super::StopRequest {
+            protocol_version: super::RUNTIME_PROTOCOL_VERSION,
+            expected_generation: generation,
+            stopped: lanes.iter().map(|lane| LaneId::from(*lane)).collect(),
+        }
+    }
+
+    /// The site policy, which may stop the backup connection.
+    fn metered_activation() -> super::RuntimeActivation {
+        let mut activation = site_activation(false);
+        activation.profile.routing.quota_stop.insert("vinn".into());
+        activation
+    }
+
+    fn armed_metered(
+        fixture: &RuntimeFixture,
+    ) -> CommandPrivilegedBackend<FakeCommandExecutor, FakeAppliedStateStore> {
+        let mut backend = fixture.backend();
+        backend
+            .activate_runtime(
+                &metered_activation(),
+                1000,
+                &fixture.observe(&up()),
+                Duration::ZERO,
+            )
+            .unwrap();
+        backend
+    }
+
+    fn stopped_interfaces(
+        backend: &mut CommandPrivilegedBackend<FakeCommandExecutor, FakeAppliedStateStore>,
+    ) -> Vec<String> {
+        let plan = backend.inspect().unwrap().applied_plan.unwrap();
+        plan.stopped.into_iter().map(|s| s.interface).collect()
+    }
+
+    #[test]
+    fn a_stop_is_one_atomic_change_and_can_be_taken_back() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_metered(&fixture);
+        let before = backend.inspect().unwrap().applied_plan.unwrap();
+        assert!(before.stopped.is_empty());
+        let topology = fixture.observe(&up());
+        let earlier = fixture.kernel.lock().unwrap().commands.len();
+        let mutations = fixture.mutations();
+
+        let status = backend
+            .set_stopped_connections(
+                &stop_request(1, &["vinn"]),
+                1000,
+                &topology,
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(status.generation, 2);
+        assert_eq!(status.phase, super::RuntimePhase::Armed);
+        assert_eq!(status.stopped, stop_request(1, &["vinn"]).stopped);
+        assert_eq!(fixture.mutations(), mutations + 1);
+        assert!(fixture.kernel.lock().unwrap().commands[earlier..]
+            .iter()
+            .all(|command| command
+                .stdin
+                .as_deref()
+                .is_none_or(|batch| !String::from_utf8_lossy(batch).contains("\"guard\""))));
+        // The site's rule still names its own connection: nothing moved.
+        let after = backend.inspect().unwrap().applied_plan.unwrap();
+        assert_eq!((&after.rules, &after.lanes), (&before.rules, &before.lanes));
+        let vinn = after.lanes.iter().find(|lane| lane.id.as_str() == "vinn");
+        assert_eq!(after.stopped[0].interface, vinn.unwrap().interface);
+
+        // The same request again changes nothing.
+        let mutations = fixture.mutations();
+        let same = backend
+            .set_stopped_connections(
+                &stop_request(2, &["vinn"]),
+                1000,
+                &topology,
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!((same.generation, fixture.mutations()), (2, mutations));
+
+        let open = backend
+            .set_stopped_connections(
+                &stop_request(2, &[]),
+                1000,
+                &topology,
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert!(open.stopped.is_empty());
+        let reopened = backend.inspect().unwrap().applied_plan.unwrap();
+        assert_eq!(reopened.content_hash(), before.content_hash());
+    }
+
+    #[test]
+    fn a_stop_is_refused_outside_the_callers_own_policy() {
+        let fixture = RuntimeFixture::new();
+        let mut idle = fixture.backend();
+        let topology = fixture.observe(&up());
+        let now = Duration::from_secs(1);
+        assert!(idle
+            .set_stopped_connections(&stop_request(0, &["vinn"]), 1000, &topology, now)
+            .is_err());
+        let mut backend = armed_metered(&fixture);
+        let mutations = fixture.mutations();
+        let other_protocol = super::StopRequest {
+            protocol_version: super::RUNTIME_PROTOCOL_VERSION + 1,
+            ..stop_request(1, &["vinn"])
+        };
+        for (request, uid) in [
+            (stop_request(1, &["vinn"]), 1001),
+            (stop_request(2, &["vinn"]), 1000),
+            (stop_request(1, &["ethernet"]), 1000),
+            (stop_request(1, &["vinn", "unknown"]), 1000),
+            (other_protocol, 1000),
+        ] {
+            assert!(backend
+                .set_stopped_connections(&request, uid, &topology, now)
+                .is_err());
+        }
+        assert_eq!(fixture.mutations(), mutations);
+        assert!(stopped_interfaces(&mut backend).is_empty());
+
+        // Without the opt-in even the owner may not stop anything.
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_site(&fixture, true);
+        assert!(backend
+            .set_stopped_connections(&stop_request(1, &["vinn"]), 1000, &topology, now)
+            .is_err());
+    }
+
+    #[test]
+    fn a_stop_outlives_failover_restart_and_a_new_activation() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_metered(&fixture);
+        backend
+            .set_stopped_connections(
+                &stop_request(1, &["vinn"]),
+                1000,
+                &fixture.observe(&up()),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        // The primary is lost and the stopped backup takes over: still shut.
+        let status = backend
+            .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(effective(&status), lane_exit("vinn"));
+        assert_eq!(stopped_interfaces(&mut backend).len(), 1);
+
+        let mut restarted = fixture.backend();
+        let status = restarted
+            .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(status.phase, super::RuntimePhase::Armed);
+        assert_eq!(status.stopped.len(), 1);
+
+        let mut again = metered_activation();
+        again.expected_generation = status.generation;
+        let applied = restarted
+            .activate_runtime(
+                &again,
+                1000,
+                &fixture.observe(&up()),
+                Duration::from_secs(4),
+            )
+            .unwrap();
+        assert_eq!(applied.status.stopped.len(), 1);
+
+        // A policy that no longer lists it opens the connection.
+        let mut without = site_activation(false);
+        without.expected_generation = applied.status.generation;
+        let applied = restarted
+            .activate_runtime(
+                &without,
+                1000,
+                &fixture.observe(&up()),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert!(applied.status.stopped.is_empty() && applied.plan.stopped.is_empty());
+    }
+
+    #[test]
+    fn another_users_activation_does_not_inherit_a_stop() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_metered(&fixture);
+        let topology = fixture.observe(&up());
+        backend
+            .set_stopped_connections(
+                &stop_request(1, &["vinn"]),
+                1000,
+                &topology,
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        let shown = backend.inspect().unwrap().visible_to(1001);
+        assert!(shown.runtime.stopped.is_empty());
+        assert!(shown.applied_plan.unwrap().stopped.is_empty());
+        let mut other = metered_activation();
+        other.expected_generation = 2;
+        let applied = backend
+            .activate_runtime(&other, 1001, &topology, Duration::from_secs(2))
+            .unwrap();
+        assert!(applied.status.stopped.is_empty());
+    }
+
+    #[test]
+    fn a_failed_stop_keeps_the_policy_and_is_tried_again_soon() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_metered(&fixture);
+        let topology = fixture.observe(&up());
+        let request = stop_request(1, &["vinn"]);
+        fixture.kernel.lock().unwrap().fail_activation_containing = Some("state_g2_".into());
+        assert!(backend
+            .set_stopped_connections(&request, 1000, &topology, Duration::from_secs(1))
+            .is_err());
+        let status = backend.runtime_status().unwrap();
+        assert_eq!(status.phase, super::RuntimePhase::Armed);
+        assert!(status.stopped.is_empty());
+
+        fixture.kernel.lock().unwrap().fail_activation_containing = None;
+        let mutations = fixture.mutations();
+        assert!(backend
+            .set_stopped_connections(&request, 1000, &topology, Duration::from_secs(2))
+            .is_err());
+        assert_eq!(fixture.mutations(), mutations);
+        let stopped = backend
+            .set_stopped_connections(&request, 1000, &topology, Duration::from_secs(4))
+            .unwrap();
+        assert_eq!(stopped.stopped, request.stopped);
+    }
+
+    #[test]
+    fn a_journaled_stop_that_the_profile_does_not_list_is_frozen() {
+        let fixture = RuntimeFixture::new();
+        drop(armed_site(&fixture, false));
+        fixture
+            .store
+            .state
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .runtime
+            .as_mut()
+            .unwrap()
+            .stopped
+            .insert("vinn".into());
+        let status = fixture
+            .backend()
+            .refresh_runtime(&fixture.observe(&up()), Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(status.phase, super::RuntimePhase::NeedsReauthorization);
+    }
+
+    #[test]
+    fn a_stop_exempts_only_the_connections_own_networks() {
+        let profile = metered_activation().profile;
+        let route = |dst: &str, protocol: &str| {
+            serde_json::json!({"dst": dst, "dev": "usb0", "scope": "link",
+                "protocol": protocol, "metric": 1})
+        };
+        // A VPN client steers half of the internet with a link route.
+        let routes = serde_json::json!([
+            {"dst": "default", "dev": "usb0", "gateway": "192.168.0.1", "metric": 1},
+            route("192.168.0.0/24", "kernel"),
+            route("0.0.0.0/1", "static"),
+        ]);
+        let links = serde_json::json!([{"ifindex": 3, "ifname": "usb0",
+            "flags": ["UP", "LOWER_UP"], "operstate": "UP"}]);
+        let addresses = serde_json::json!([{"ifindex": 3, "ifname": "usb0", "addr_info": [
+            {"family": "inet", "local": "192.168.0.2", "scope": "global"}]}]);
+        let topology = crate::backend::parse_topology(crate::backend::TopologyInput {
+            links: links.to_string().as_bytes(),
+            addresses: addresses.to_string().as_bytes(),
+            routes_v4: routes.to_string().as_bytes(),
+            routes_v6: b"[]",
+            rules_v4: b"[]",
+            rules_v6: b"[]",
+        })
+        .unwrap();
+        assert_eq!(
+            topology.interface("usb0").unwrap().connected_networks.len(),
+            2
+        );
+        let decision = super::PrimarySelector::new(&profile, &topology).update(
+            &profile.routing,
+            &topology,
+            Duration::ZERO,
+        );
+        let plan = super::compile_runtime_plan(
+            &profile,
+            &topology,
+            &topology.kernel_networks(),
+            &site_addresses(&["203.0.113.1/32"]),
+            &stop_request(1, &["vinn"]).stopped,
+            &decision,
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.stopped[0].interface, "usb0");
+        assert_eq!(
+            plan.stopped[0].local_networks,
+            ["192.168.0.0/24".parse().unwrap()]
+        );
     }
 
     #[test]

@@ -27,6 +27,10 @@ pub struct RoutingPolicy {
     /// connection of that rule. Omitted while off, like `automatic_addresses`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rule_dns: bool,
+    /// Connections that may be stopped, and opened again, without another
+    /// approval when their quota is used up. Omitted while empty.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub quota_stop: BTreeSet<LaneId>,
 }
 
 impl Default for RoutingPolicy {
@@ -38,6 +42,7 @@ impl Default for RoutingPolicy {
             automatic_failover: true,
             automatic_addresses: false,
             rule_dns: false,
+            quota_stop: BTreeSet::new(),
         }
     }
 }
@@ -56,6 +61,9 @@ impl RoutingPolicy {
             if !exists(id) {
                 return Err(DomainError::UnknownLane(id.clone()));
             }
+        }
+        if let Some(unknown) = self.quota_stop.iter().find(|id| !exists(id)) {
+            return Err(DomainError::UnknownLane(unknown.clone()));
         }
         let mut seen = BTreeSet::new();
         for backup in &self.backups {
@@ -83,6 +91,7 @@ mod tests {
         let mut policy = RoutingPolicy::default();
         let json = serde_json::to_string(&policy).unwrap();
         assert!(!json.contains("rule_dns") && !json.contains("automatic_addresses"));
+        assert!(!json.contains("quota_stop"));
         assert_eq!(
             serde_json::from_str::<RoutingPolicy>(&json).unwrap(),
             policy
@@ -93,6 +102,25 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<RoutingPolicy>(&json).unwrap(),
             policy
+        );
+    }
+
+    #[test]
+    fn only_a_connection_of_the_profile_can_be_stopped() {
+        let lane = Lane {
+            id: "vinn".into(),
+            name: "VINN".into(),
+            interface: "usb0".into(),
+            fallback_lane: None,
+            failure_policy: crate::domain::LaneFailurePolicy::Block,
+        };
+        let mut policy = RoutingPolicy::default();
+        policy.quota_stop.insert("vinn".into());
+        assert_eq!(policy.validate(std::slice::from_ref(&lane)), Ok(()));
+        policy.quota_stop.insert("other".into());
+        assert_eq!(
+            policy.validate(&[lane]),
+            Err(DomainError::UnknownLane("other".into()))
         );
     }
 }

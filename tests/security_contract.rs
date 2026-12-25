@@ -29,13 +29,15 @@ fn bus_methods(source: &str) -> Vec<(String, String)> {
 #[test]
 fn every_helper_method_asks_for_authorization_or_is_reviewed_here() {
     // Reviewed: a constant; a signal without policy details; a response cut to
-    // what the caller may see; and an addition only the grant's owner may ask
-    // for, inside the limits of `address_extension`.
+    // what the caller may see; an addition only the grant's owner may ask for,
+    // inside the limits of `address_extension`; and a stop or its end, only for
+    // the grant's owner and the connections that the authorized profile lists.
     let without_question = [
         "get_runtime_protocol",
         "runtime_changed",
         "inspect",
         "extend_addresses",
+        "set_stopped_connections",
     ];
     let authorizing = [
         "self.core\n            .authorize_mutation(sender)",

@@ -29,6 +29,20 @@ pub struct KernelPlan {
     pub profile_id: ProfileId,
     pub lanes: Vec<LanePlan>,
     pub rules: Vec<CompiledRule>,
+    /// Connections whose quota is used up. Omitted while empty, so existing
+    /// plans keep their hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<StoppedConnection>,
+}
+
+/// Nothing may leave by this interface, except to its own networks. Named and
+/// not indexed, like the counters of its quota: a modem that is plugged in
+/// again must not come back open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoppedConnection {
+    pub lane: LaneId,
+    pub interface: String,
+    pub local_networks: Vec<IpNet>,
 }
 
 impl KernelPlan {
@@ -100,12 +114,14 @@ impl KernelPlan {
         covered || switched_off
     }
 
-    /// Whether the two plans differ in nothing but their generation and rules,
-    /// so that one ruleset can replace the other without touching a route.
+    /// Whether the two plans differ in nothing but their generation, rules and
+    /// stopped connections, so that one ruleset can replace the other without
+    /// touching a route.
     pub(crate) fn differs_only_in_rules(&self, other: &Self) -> bool {
         let without_rules = |plan: &Self| Self {
             generation: 0,
             rules: vec![],
+            stopped: vec![],
             ..plan.clone()
         };
         without_rules(self) == without_rules(other)
@@ -121,6 +137,8 @@ impl KernelPlan {
             profile_id: &'a ProfileId,
             lanes: &'a [LanePlan],
             rules: &'a [CompiledRule],
+            #[serde(skip_serializing_if = "<[_]>::is_empty")]
+            stopped: &'a [StoppedConnection],
         }
 
         let content = PolicyContent {
@@ -131,6 +149,7 @@ impl KernelPlan {
             profile_id: &self.profile_id,
             lanes: &self.lanes,
             rules: &self.rules,
+            stopped: &self.stopped,
         };
         let canonical = serde_json::to_vec(&content)
             .expect("serializing kernel plan policy content cannot fail");

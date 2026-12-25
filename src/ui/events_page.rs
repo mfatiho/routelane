@@ -104,6 +104,12 @@ pub fn event_text(
         EventKind::QuotaFull { lane_id, .. } => {
             u.event_quota_full.replace("{lane}", &names.lane(lane_id))
         }
+        EventKind::QuotaStopped { lane_id } => u
+            .event_quota_stopped
+            .replace("{lane}", &names.lane(lane_id)),
+        EventKind::QuotaReopened { lane_id } => u
+            .event_quota_reopened
+            .replace("{lane}", &names.lane(lane_id)),
         EventKind::Blocked { families } => u
             .event_blocked
             .replace("{families}", &families.join(u.event_and)),
@@ -170,6 +176,7 @@ pub fn event_text(
             EventKind::ApplyFailed { .. }
                 | EventKind::Blocked { .. }
                 | EventKind::QuotaFull { .. }
+                | EventKind::QuotaStopped { .. }
                 | EventKind::RuntimeAttention { .. }
         ),
     }
@@ -592,27 +599,112 @@ mod tests {
     fn other_event_kinds_and_missing_names_remain_distinct() {
         let names = EventNames::default();
         let cases = [
-            (EventKind::Blocked { families: vec!["IPv4".into(), "IPv6".into()] },
-             "Kullanılabilir onaylı bağlantı yok; yönetilen trafik engellendi — IPv4 ve IPv6", "No approved connection is available; managed traffic is blocked — IPv4 and IPv6", None),
-            (EventKind::ApplyFailed { code: "APPLY_FAILED".into(), message: "denied".into(), rolled_back: Some(false) },
-             "Yönlendirme uygulanamadı, önceki ayar geri yüklenemedi", "Routing could not be applied, previous settings could not be restored", Some("APPLY_FAILED · denied · rollback: failed")),
-            (EventKind::ApplyFailed { code: "APPLY_FAILED".into(), message: "denied".into(), rolled_back: None },
-             "Yönlendirme uygulanamadı", "Routing could not be applied", Some("APPLY_FAILED · denied · rollback: unconfirmed")),
-            (EventKind::ProfileApplied { profile: "Work".into() }, "Profil uygulandı: Work", "Profile applied: Work", None),
-            (EventKind::ProfileDeactivated, "Yönlendirme kapatıldı", "Routing deactivated", None),
-            (EventKind::RuntimeAttention { phase: "degraded".into(), message: Some("check lane".into()) },
-             "Yönlendirme dikkat gerektiriyor: degraded", "Routing needs attention: degraded", Some("check lane")),
-            (EventKind::QuotaFull { lane_id: "removed-lane".into(), used: 21_000_000_000, limit: 20_000_000_000 },
-             "removed-lane kotası doldu — trafik kesilmedi; operatörünüz ek ücret alabilir.", "removed-lane quota is full — traffic was not stopped; your operator may charge extra.", None),
-            (EventKind::StoreRecovered { file: "events-v1.jsonl".into() },
-             "Bozuk kayıt korundu, yeni depo açıldı: events-v1.jsonl", "Corrupt data preserved, new store opened: events-v1.jsonl", None),
-            (EventKind::RuleApplied { rule_id: "removed-rule".into() }, "“removed-rule” kuralı uygulandı", "Rule “removed-rule” applied", None),
-            (EventKind::AddressesAdded { domains: vec!["a.example".into(), "b.example".into()], count: 3 },
-             "Yeni adresler otomatik eklendi (3): a.example, b.example", "New addresses added automatically (3): a.example, b.example", None),
-            (EventKind::Failover { from: None, to: "removed-lane".into(), families: vec!["IPv4".into()] },
-             "Sistem varsayılanı kesildi, removed-lane'ye geçildi — IPv4", "System default disconnected, switched to removed-lane — IPv4", None),
-            (EventKind::Failback { to: "removed-lane".into(), backup_seconds: 59, backup_bytes: None },
-             "removed-lane'ye geri dönüldü — 0 dk yedekte, Bilinmiyor", "Returned to removed-lane — 0 min on backup, Unknown", None),
+            (
+                EventKind::Blocked {
+                    families: vec!["IPv4".into(), "IPv6".into()],
+                },
+                "Kullanılabilir onaylı bağlantı yok; yönetilen trafik engellendi — IPv4 ve IPv6",
+                "No approved connection is available; managed traffic is blocked — IPv4 and IPv6",
+                None,
+            ),
+            (
+                EventKind::ApplyFailed {
+                    code: "APPLY_FAILED".into(),
+                    message: "denied".into(),
+                    rolled_back: Some(false),
+                },
+                "Yönlendirme uygulanamadı, önceki ayar geri yüklenemedi",
+                "Routing could not be applied, previous settings could not be restored",
+                Some("APPLY_FAILED · denied · rollback: failed"),
+            ),
+            (
+                EventKind::ApplyFailed {
+                    code: "APPLY_FAILED".into(),
+                    message: "denied".into(),
+                    rolled_back: None,
+                },
+                "Yönlendirme uygulanamadı",
+                "Routing could not be applied",
+                Some("APPLY_FAILED · denied · rollback: unconfirmed"),
+            ),
+            (
+                EventKind::ProfileApplied {
+                    profile: "Work".into(),
+                },
+                "Profil uygulandı: Work",
+                "Profile applied: Work",
+                None,
+            ),
+            (
+                EventKind::ProfileDeactivated,
+                "Yönlendirme kapatıldı",
+                "Routing deactivated",
+                None,
+            ),
+            (
+                EventKind::RuntimeAttention {
+                    phase: "degraded".into(),
+                    message: Some("check lane".into()),
+                },
+                "Yönlendirme dikkat gerektiriyor: degraded",
+                "Routing needs attention: degraded",
+                Some("check lane"),
+            ),
+            (
+                EventKind::QuotaFull {
+                    lane_id: "removed-lane".into(),
+                    used: 21_000_000_000,
+                    limit: 20_000_000_000,
+                },
+                "removed-lane kotası doldu — operatörünüz ek ücret alabilir.",
+                "removed-lane quota is full — your operator may charge extra.",
+                None,
+            ),
+            (
+                EventKind::StoreRecovered {
+                    file: "events-v1.jsonl".into(),
+                },
+                "Bozuk kayıt korundu, yeni depo açıldı: events-v1.jsonl",
+                "Corrupt data preserved, new store opened: events-v1.jsonl",
+                None,
+            ),
+            (
+                EventKind::RuleApplied {
+                    rule_id: "removed-rule".into(),
+                },
+                "“removed-rule” kuralı uygulandı",
+                "Rule “removed-rule” applied",
+                None,
+            ),
+            (
+                EventKind::AddressesAdded {
+                    domains: vec!["a.example".into(), "b.example".into()],
+                    count: 3,
+                },
+                "Yeni adresler otomatik eklendi (3): a.example, b.example",
+                "New addresses added automatically (3): a.example, b.example",
+                None,
+            ),
+            (
+                EventKind::Failover {
+                    from: None,
+                    to: "removed-lane".into(),
+                    families: vec!["IPv4".into()],
+                },
+                "Sistem varsayılanı kesildi, removed-lane'ye geçildi — IPv4",
+                "System default disconnected, switched to removed-lane — IPv4",
+                None,
+            ),
+            (
+                EventKind::Failback {
+                    to: "removed-lane".into(),
+                    backup_seconds: 59,
+                    backup_bytes: None,
+                },
+                "removed-lane'ye geri dönüldü — 0 dk yedekte, Bilinmiyor",
+                "Returned to removed-lane — 0 min on backup, Unknown",
+                None,
+            ),
         ];
         for (kind, tr, en, detail) in cases {
             let event = UsageEvent {
@@ -709,13 +801,13 @@ mod tests {
             (
                 Language::Tr,
                 "VINN kotasının %80'i doldu — 16,0 / 20 GB · 4 GB kaldı · 1 Aralık'ta yenilenir",
-                "VINN kotası doldu — trafik kesilmedi; operatörünüz ek ücret alabilir.",
+                "VINN kotası doldu — operatörünüz ek ücret alabilir.",
                 "VINN kotasının %80'i doldu — 16,0 / 20 GB · 4 GB kaldı",
             ),
             (
                 Language::En,
                 "VINN quota is 80% used — 16.0 / 20 GB · 4 GB left · renews on 1 December",
-                "VINN quota is full — traffic was not stopped; your operator may charge extra.",
+                "VINN quota is full — your operator may charge extra.",
                 "VINN quota is 80% used — 16.0 / 20 GB · 4 GB left",
             ),
         ] {

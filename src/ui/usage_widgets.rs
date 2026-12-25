@@ -203,6 +203,8 @@ mod tests {
                 limit_bytes: 20_000_000_000,
                 reset_day: 1,
                 warn_percent: 80,
+                stop_percent: routelane::usage::quota::DEFAULT_STOP_PERCENT,
+                use_anyway: None,
             },
             period_start: LocalDate::parse("2026-11-01").unwrap(),
             next_reset: LocalDate::parse("2026-12-01").unwrap(),

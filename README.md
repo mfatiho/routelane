@@ -18,8 +18,8 @@ Current capabilities:
 - a per-user daemon and versioned Unix-socket IPC
 - a small system D-Bus helper authorized by Polkit
 - kernel-derived Connection Health reports
-- per-connection data usage, an optional monthly quota with notifications, and
-  a 30-day local event history
+- per-connection data usage, an optional monthly quota with notifications
+  and an optional stop before it is full, and a 30-day local event history
 - transactional apply, rollback, ownership checks, and conflict diagnostics
 - development `.deb` and `.rpm` packages
 
@@ -333,12 +333,34 @@ A quota is optional and set per connection with "Kota ayarla": a monthly
 limit, a reset day (1–31; a missing day uses the month's last day, at local
 midnight), a warning threshold (default 80%) and a manual "used this period"
 value to match the operator's counter. The quota counts the interface's total
-traffic. RouteLane never stops or throttles traffic: at the warning threshold
-and when the quota is full it shows a desktop notification (or a toast while
-the window is open), once per period. A quota belongs to the network
+traffic. At the warning threshold and when the quota is full RouteLane shows a
+desktop notification (or a toast while the window is open), once per period.
+Unless you turn on the stop below, that is all it does. A quota belongs to the network
 interface, so a phone's Wi-Fi hotspot on the same Wi-Fi adapter as other
 networks counts them too; the quota window says so for wireless adapters.
 Quotas by Wi-Fi network (SSID) are a later item.
+
+**Stop before the quota is full** ("Kota dolmadan bağlantıyı durdur" in the
+quota window, or the connection's ID in `routing.quota_stop`) is off by default
+and is disclosed and authorized once, when the profile is applied. At the stop
+point (default 95% of the quota, 50–100) the helper drops everything that leaves
+through that connection: ruled and unruled traffic, applications, virtual
+machines and open downloads. Nothing moves to another connection, whatever
+its "if the connection goes down" setting says. Its own local network, for
+example the modem's page, stays reachable. The connection opens by itself when a new period starts,
+when you raise the quota or correct the used amount, or with "Bu dönem yine de
+kullan" on Overview, which lasts until the quota renews. Each stop and reopening
+is notified and listed in Events; Overview, the tray menu, site checks and
+`routelanectl status` show it.
+
+Its limits:
+
+- It works only while routing is on and the user daemon runs. Usage while
+  neither runs is not counted either.
+- It can overshoot. Usage is read every 2 seconds within 4 GB of the stop point,
+  and packets already on their way still arrive. Keep a margin, because the
+  operator's counter can differ.
+- While a password question for another change is open, a stop waits for it.
 
 Each row on Connections shows that connection's own usage: today's totals,
 the last seven days, or the quota bar for this period. Full charts are available
@@ -610,7 +632,8 @@ devices, and oversized files are rejected.
 
 Every version-4 profile requires a `routing` object with these four fields;
 unknown fields are rejected. The optional `automatic_addresses` and `rule_dns` are
-`false` when omitted. `unmatched_traffic` is `"PreserveSystem"` or
+`false` when omitted; the optional `quota_stop` lists the lane IDs that may be
+stopped before their quota is full. `unmatched_traffic` is `"PreserveSystem"` or
 `"UsePrimary"`, `primary` is either `"FollowSystemDefault"` or
 `{"Lane": "<lane-id>"}`, and `backups` lists the lane IDs the user approved
 for failover.

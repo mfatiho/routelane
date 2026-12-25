@@ -188,6 +188,7 @@ impl PrivilegedHelperClient for FakeHelper {
             failback_in_ms: None,
             unmatched_traffic: Some(plan.unmatched_traffic),
             rule_dns: None,
+            stopped: Default::default(),
         };
         *self.runtime.lock().unwrap() = RuntimeStatus {
             generation: plan.generation,
@@ -427,6 +428,7 @@ fn applied_fixture_plan(generation: u64) -> KernelPlan {
         profile_id: ProfileId::from("default"),
         lanes: vec![],
         rules: vec![],
+        stopped: vec![],
     }
 }
 

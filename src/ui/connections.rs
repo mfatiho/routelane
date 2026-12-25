@@ -862,6 +862,8 @@ impl ConnectionsPage {
                         texts,
                         lane_copy.clone(),
                         controller.clone(),
+                        live_profile.clone(),
+                        on_save.clone(),
                         edit,
                     );
                 }

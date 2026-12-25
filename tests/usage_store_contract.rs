@@ -146,6 +146,8 @@ fn quota_usage_correction_and_thresholds_fire_once_per_period() {
         limit_bytes: 20_000_000_000,
         reset_day: 1,
         warn_percent: 80,
+        stop_percent: routelane::usage::quota::DEFAULT_STOP_PERCENT,
+        use_anyway: None,
     };
     let (mut store, _) = UsageStore::open(&path, "boot");
     store.record_sample(&lane, date(1), sample(3, 0, 0));
@@ -378,6 +380,8 @@ fn corrections_and_changed_crossing_state_dirty_the_store() {
         limit_bytes: 100_000_000,
         reset_day: 1,
         warn_percent: 80,
+        stop_percent: routelane::usage::quota::DEFAULT_STOP_PERCENT,
+        use_anyway: None,
     };
     assert!(store.crossings(&lane, &quota, date(10)).is_empty());
     assert!(

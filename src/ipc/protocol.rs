@@ -170,6 +170,10 @@ pub struct DestinationReport {
     /// What each connection's own DNS answered; a connection that gave no
     /// answer is left out.
     pub dns: Vec<LaneAnswer>,
+    /// Connections that send nothing to the internet now, whatever the exits
+    /// above say.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stopped: BTreeSet<LaneId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

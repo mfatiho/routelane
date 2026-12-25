@@ -155,6 +155,7 @@ impl PrivilegedHelperClient for RuntimeHelper {
         state.runtime = RuntimeStatus {
             unmatched_traffic: Some(mode),
             rule_dns: None,
+            stopped: Default::default(),
             grant: Some(RuntimeGrant {
                 owner_uid: 1000,
                 boot_id: "boot".into(),

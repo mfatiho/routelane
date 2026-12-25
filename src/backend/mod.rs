@@ -41,8 +41,8 @@ pub use nft_document::{
 pub use nftables::{render_ruleset, NftRenderError, TableMode};
 pub use plan::{
     CompiledAction, CompiledRule, CompiledTarget, KernelPlan, LaneAvailability, LanePlan, PlanHash,
-    ResolutionSnapshot, RouteMode, MARK_BASE, MARK_MAX, RULE_PRIORITY_BASE, RULE_PRIORITY_MAX,
-    TABLE_BASE, TABLE_MAX,
+    ResolutionSnapshot, RouteMode, StoppedConnection, MARK_BASE, MARK_MAX, RULE_PRIORITY_BASE,
+    RULE_PRIORITY_MAX, TABLE_BASE, TABLE_MAX,
 };
 pub(crate) use planner::check_application_blocks;
 pub use planner::{compile_profile, compile_profile_with_primary, Capability, PlanError};
@@ -64,8 +64,9 @@ pub(crate) use rule_dns::rule_connection;
 pub use rule_dns::{RuleDnsStatus, UncoveredReason, UncoveredSite};
 pub use runtime::{
     policy_hash, restrict_to_grant, RuntimeActivation, RuntimeApplyResponse, RuntimeEnvironment,
-    RuntimeGrant, RuntimePhase, RuntimeRecord, RuntimeRestoreReceipt, RuntimeStatus,
-    SystemRuntimeEnvironment, MAX_ACTIVATION_JSON_BYTES, RUNTIME_PROTOCOL_VERSION,
+    RuntimeGrant, RuntimePhase, RuntimeRecord, RuntimeRestoreReceipt, RuntimeStatus, StopRequest,
+    SystemRuntimeEnvironment, MAX_ACTIVATION_JSON_BYTES, MAX_STOP_JSON_BYTES,
+    RUNTIME_PROTOCOL_VERSION,
 };
 pub use runtime_monitor::{
     drive_runtime, forward_kernel_notifications, MonitorEvent, MonitorTiming, RuntimeRefresher,

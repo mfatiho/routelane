@@ -257,6 +257,12 @@ fn tray_lanes(profile: &Profile, session: &UiSession, texts: Texts) -> Vec<TrayL
                         .replace("{percent}", &format!("{percent:.0}")),
                 );
             }
+            if status
+                .filter(|_| active)
+                .is_some_and(|status| status.primary.stopped.contains(&lane.id))
+            {
+                parts.push(texts.site.stopped.to_owned());
+            }
             TrayLane {
                 id: lane.id.clone(),
                 label: if parts.is_empty() {
@@ -742,5 +748,31 @@ mod tests {
             assert!(view.problem);
             assert_eq!(view.action, Some(TrayRoutingAction::Disable));
         }
+    }
+
+    #[test]
+    fn a_stopped_connection_says_so_in_the_menu() {
+        let mut p = profile();
+        p.lanes.push(routelane::domain::Lane {
+            id: "vinn".into(),
+            name: "VINN".into(),
+            interface: "usb0".into(),
+            fallback_lane: None,
+            failure_policy: routelane::domain::LaneFailurePolicy::Block,
+        });
+        let mut s = applied_session(&p);
+        let mut status = s.confirmed_status().unwrap().clone();
+        status.primary.stopped.insert("vinn".into());
+        s.handle_daemon(crate::DaemonToUi::Snapshot {
+            epoch: 1,
+            status,
+            profiles: vec![p.clone()],
+        });
+        let view = TrayPresentation::from_session(&p, &s, Language::Tr);
+        assert!(
+            view.lanes[0].label.ends_with("durduruldu"),
+            "{}",
+            view.lanes[0].label
+        );
     }
 }

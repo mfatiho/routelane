@@ -7,14 +7,19 @@ use super::{
 };
 use gtk4::{self as gtk, prelude::*};
 use libadwaita::{self as adw, prelude::*};
-use routelane::{domain::Lane, usage::service::LaneUsage};
-use std::rc::Rc;
+use routelane::{
+    domain::{Lane, Profile},
+    usage::service::LaneUsage,
+};
+use std::{cell::RefCell, rc::Rc};
 
 pub fn open(
     parent: &adw::ApplicationWindow,
     texts: Texts,
     lane: Lane,
     controller: Rc<UiController>,
+    profile: Rc<RefCell<Profile>>,
+    on_save: Rc<dyn Fn(Profile) -> bool>,
     on_edit: Rc<dyn Fn()>,
 ) {
     let window = adw::ApplicationWindow::builder()
@@ -181,6 +186,7 @@ pub fn open(
         let lane = lane.clone();
         let controller = controller.clone();
         let current_usage = usage.clone();
+        let (profile, on_save) = (profile.clone(), on_save.clone());
         quota.connect_clicked(move |_| {
             if let Some(parent) = parent.upgrade() {
                 quota_dialog::open(
@@ -189,6 +195,8 @@ pub fn open(
                     &lane,
                     current_usage.as_ref(),
                     controller.clone(),
+                    profile.clone(),
+                    on_save.clone(),
                 );
             }
         });

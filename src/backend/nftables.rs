@@ -28,7 +28,9 @@ pub fn render_ruleset(plan: &KernelPlan, mode: TableMode) -> Result<String, NftR
     if plan
         .lanes
         .iter()
-        .any(|l| !is_kernel_interface_name(&l.interface))
+        .map(|lane| &lane.interface)
+        .chain(plan.stopped.iter().map(|stopped| &stopped.interface))
+        .any(|interface| !is_kernel_interface_name(interface))
     {
         return Err(NftRenderError::InvalidInterfaceName);
     }

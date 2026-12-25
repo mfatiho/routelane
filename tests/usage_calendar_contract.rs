@@ -77,6 +77,8 @@ fn local_midnight_round_trips_and_settings_file_is_private() {
                 limit_bytes: 20_000_000_000,
                 reset_day: 1,
                 warn_percent: 80,
+                stop_percent: routelane::usage::quota::DEFAULT_STOP_PERCENT,
+                use_anyway: None,
             },
         )]),
     };

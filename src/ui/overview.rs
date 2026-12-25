@@ -82,12 +82,14 @@ pub fn status_copy(session: &UiSession, texts: Texts) -> (&'static str, &'static
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum AttentionAction {
     None,
     Warning,
     Reapply,
     Connections,
+    /// The connection is stopped; the user may open it for this period.
+    UseAnyway(LaneId),
 }
 struct AttentionItem {
     text: String,
@@ -232,7 +234,34 @@ fn attention_items(profile: &Profile, session: &UiSession, texts: Texts) -> Atte
             });
         }
     }
+    let stopped = status
+        .filter(|status| status.applied_profile_id.as_ref() == Some(&profile.id))
+        .map(|status| status.primary.stopped.clone())
+        .unwrap_or_default();
     for lane in &profile.lanes {
+        if stopped.contains(&lane.id) {
+            let text = texts.ux.quota_stopped.replace("{lane}", &lane.name);
+            let quota = session
+                .lane_usage(lane)
+                .and_then(|usage| usage.quota.as_ref());
+            result.items.push(match quota {
+                Some(quota) => AttentionItem {
+                    text: format!(
+                        "{text} {}",
+                        texts.ux.quota_stopped_until.replace(
+                            "{date}",
+                            &crate::ui::usage_widgets::reset_date(quota.next_reset, texts.language)
+                        )
+                    ),
+                    action: AttentionAction::UseAnyway(lane.id.clone()),
+                },
+                None => AttentionItem {
+                    text,
+                    action: AttentionAction::Warning,
+                },
+            });
+            continue;
+        }
         let quota = session
             .lane_usage(lane)
             .and_then(|u| u.quota.as_ref())
@@ -571,6 +600,7 @@ fn assigned_names(
     })
 }
 
+type UseAnyway = Rc<RefCell<Rc<dyn Fn(&LaneId)>>>;
 type SelectSection = Rc<RefCell<Rc<dyn Fn(Section)>>>;
 
 #[derive(Clone)]
@@ -590,6 +620,7 @@ pub struct Overview {
     technical: gtk::Label,
     expander: gtk::Expander,
     on_select: SelectSection,
+    on_use_anyway: UseAnyway,
     rendered: RefCell<String>,
     catalog: RefCell<DesktopCatalog>,
     texts: Texts,
@@ -758,6 +789,7 @@ impl Overview {
             technical,
             expander,
             on_select,
+            on_use_anyway: Rc::new(RefCell::new(Rc::new(|_| {}))),
             rendered: RefCell::new(String::new()),
             catalog: RefCell::new(DesktopCatalog::default()),
             texts,
@@ -769,6 +801,9 @@ impl Overview {
     }
     pub fn set_on_select(&self, on_select: Rc<dyn Fn(Section)>) {
         *self.on_select.borrow_mut() = on_select;
+    }
+    pub fn set_on_use_anyway(&self, on_use_anyway: Rc<dyn Fn(&LaneId)>) {
+        *self.on_use_anyway.borrow_mut() = on_use_anyway;
     }
     pub fn set_system_attention(&self, message: Option<&str>) {
         self.system_attention.set_visible(message.is_some());
@@ -787,7 +822,7 @@ impl Overview {
         let items: Vec<(String, AttentionAction)> = attention
             .items
             .iter()
-            .map(|item| (item.text.clone(), item.action))
+            .map(|item| (item.text.clone(), item.action.clone()))
             .collect();
         // Rows are rebuilt only when their content changes: a usage or status
         // poll must not reset keyboard focus on an activatable row.
@@ -836,6 +871,22 @@ impl Overview {
                     let row = row(text, "", "overview-notice");
                     row.add_prefix(&tone_icon(Tone::Warning));
                     navigate(&row, &self.on_select, Section::Connections);
+                    self.quotas.append(&row);
+                }
+                AttentionAction::UseAnyway(lane_id) => {
+                    let row = row(text, "", "overview-notice");
+                    row.add_prefix(&tone_icon(Tone::Warning));
+                    let button = gtk::Button::with_label(self.texts.ux.quota_use_anyway);
+                    button.set_widget_name("overview-use-anyway");
+                    button.set_valign(gtk::Align::Center);
+                    crate::ui::form::wrap_button(&button);
+                    let handler = self.on_use_anyway.clone();
+                    let lane_id = lane_id.clone();
+                    button.connect_clicked(move |_| {
+                        let handler = handler.borrow().clone();
+                        handler(&lane_id);
+                    });
+                    row.add_suffix(&button);
                     self.quotas.append(&row);
                 }
                 AttentionAction::None | AttentionAction::Warning => {
@@ -1355,6 +1406,47 @@ pub(crate) mod tests {
             .iter()
             .any(|item| item.text == texts.primary.needs_reauthorization));
     }
+    #[test]
+    fn a_stopped_connection_replaces_its_quota_notice_and_can_be_opened() {
+        let profile = profile();
+        let mut session = applied_session(&profile);
+        let mut status = session.confirmed_status().unwrap().clone();
+        status.primary.stopped.insert("vinn".into());
+        session.handle_daemon(DaemonToUi::Snapshot {
+            epoch: 1,
+            status,
+            profiles: vec![profile.clone()],
+        });
+        let shown = |profile: &Profile, session: &UiSession, texts| {
+            attention_items(profile, session, texts)
+                .items
+                .into_iter()
+                .map(|item| (item.text, item.action))
+                .collect::<Vec<_>>()
+        };
+        let tr = Language::Tr.texts();
+        let name = &profile.lanes[1].name;
+        let stopped = tr.ux.quota_stopped.replace("{lane}", name);
+        // Without a verified quota there is nothing to send back.
+        assert_eq!(
+            shown(&profile, &session, tr),
+            [(stopped.clone(), AttentionAction::Warning)]
+        );
+        with_vinn_quota(&mut session, 96, true);
+        assert_eq!(
+            shown(&profile, &session, tr),
+            [(
+                format!("{stopped} 1 Aralık'ta kendiliğinden açılır."),
+                AttentionAction::UseAnyway("vinn".into())
+            )]
+        );
+        // A profile that is not the active one says nothing about it.
+        let mut other = profile.clone();
+        other.id = "other".into();
+        assert!(shown(&other, &session, tr)
+            .iter()
+            .all(|(_, action)| *action == AttentionAction::Connections));
+    }
     fn with_vinn_quota(session: &mut UiSession, used_bytes: u64, enabled: bool) {
         let id = sent(
             session
@@ -1380,6 +1472,8 @@ pub(crate) mod tests {
                                 limit_bytes: 100,
                                 reset_day: 1,
                                 warn_percent: 80,
+                                stop_percent: routelane::usage::quota::DEFAULT_STOP_PERCENT,
+                                use_anyway: None,
                             },
                             period_start: LocalDate::parse("2026-11-01").unwrap(),
                             next_reset: LocalDate::parse("2026-12-01").unwrap(),
@@ -1624,6 +1718,8 @@ pub(crate) mod tests {
                                     limit_bytes: 100,
                                     reset_day: 1,
                                     warn_percent: 80,
+                                    stop_percent: routelane::usage::quota::DEFAULT_STOP_PERCENT,
+                                    use_anyway: None,
                                 },
                                 period_start: LocalDate::parse("2026-11-01").unwrap(),
                                 next_reset: LocalDate::parse("2026-12-01").unwrap(),

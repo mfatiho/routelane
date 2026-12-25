@@ -7,7 +7,7 @@
 //! Only a policy that opted in may gain addresses for its own domain rules
 //! (see `address_extension`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -25,6 +25,8 @@ use crate::domain::{LaneId, Profile, UnmatchedTraffic};
 pub const RUNTIME_PROTOCOL_VERSION: u32 = 3;
 /// Upper bound for an activation request (profile plus resolutions).
 pub const MAX_ACTIVATION_JSON_BYTES: usize = 1024 * 1024;
+/// Upper bound for one `StopRequest`.
+pub const MAX_STOP_JSON_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +35,16 @@ pub struct RuntimeActivation {
     pub profile: Profile,
     pub resolutions: ResolutionSnapshot,
     pub expected_generation: u64,
+}
+
+/// The connections of the armed policy that must be stopped; every other one
+/// is open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopRequest {
+    pub protocol_version: u32,
+    pub expected_generation: u64,
+    pub stopped: BTreeSet<LaneId>,
 }
 
 /// Authority granted by one interactive authorization. Never supplied by a
@@ -59,6 +71,9 @@ pub struct RuntimeRecord {
     /// apart from `resolutions`, so the grant still names what was approved.
     #[serde(default, skip_serializing_if = "ResolutionSnapshot::is_empty")]
     pub(crate) extended: ResolutionSnapshot,
+    /// Connections that are stopped now; never more than the profile lists.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) stopped: BTreeSet<LaneId>,
     pub decision: PrimaryDecision,
     /// Do not recycle a retired mark while old conntrack entries may still
     /// name it. Older journals can recover the lower bound from the live plan.
@@ -100,6 +115,9 @@ pub struct RuntimeStatus {
     /// `None` while the armed profile leaves DNS alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_dns: Option<RuleDnsStatus>,
+    /// Connections that nothing may leave by, because their quota is used up.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stopped: BTreeSet<LaneId>,
 }
 
 impl Default for RuntimeStatus {
@@ -119,6 +137,7 @@ impl RuntimeStatus {
             failback_in_ms: None,
             unmatched_traffic: None,
             rule_dns: None,
+            stopped: BTreeSet::new(),
         }
     }
 

@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use ipnet::IpNet;
 use routelane::backend::{
     render_ruleset, CompiledAction, CompiledRule, CompiledTarget, KernelPlan, LaneAvailability,
-    LanePlan, NftRenderError, RouteMode, TableMode,
+    LanePlan, NftRenderError, RouteMode, StoppedConnection, TableMode,
 };
 use routelane::domain::{LaneFailurePolicy, LaneId, ProfileId, RuleId};
 
@@ -85,6 +85,68 @@ mod affinity {
                 "snapshot_text":render_ruleset(&fixture_kernel_plan_with_all_actions(),TableMode::Create).unwrap()})
             );
         }
+    }
+
+    #[test]
+    fn a_stopped_connection_sends_only_to_its_own_network() {
+        let mut p = plan();
+        p.stopped = vec![StoppedConnection {
+            lane: "vinn".into(),
+            interface: "usb0".into(),
+            local_networks: vec!["192.168.0.0/24".parse().unwrap()],
+        }];
+        let document = render_nft_document(Some(&p), None, false);
+        let egress = |packet: Packet| execute(&document, "egress_guard", &mut packet.clone());
+        let on = |oif, oifname| Packet {
+            oif,
+            oifname,
+            ..Default::default()
+        };
+        // Unmarked system traffic, a rule's own open flow, forwarded traffic,
+        // and the same modem after it was plugged in again.
+        for packet in [
+            on(3, "usb0"),
+            Packet {
+                mark: 0x524c0002,
+                ct_mark: 0x524c0002,
+                state: "established",
+                ..on(3, "usb0")
+            },
+            Packet {
+                iif: 7,
+                ..on(3, "usb0")
+            },
+            on(9, "usb0"),
+        ] {
+            assert_eq!(egress(packet), "drop");
+        }
+        let modem = |port| Packet {
+            destination: "192.168.0.1",
+            dport: port,
+            ..on(3, "usb0")
+        };
+        assert_eq!(egress(modem(80)), "return");
+        assert_eq!(egress(modem(53)), "return");
+        assert_eq!(egress(on(2, "eth0")), "return");
+        // The other guards still apply to the exempt network.
+        assert_eq!(
+            egress(Packet {
+                mark: 0x524c0001,
+                ct_mark: 0x524c0001,
+                ..modem(80)
+            }),
+            "drop"
+        );
+        let text = render_ruleset(&p, TableMode::Create).unwrap();
+        assert!(text.contains("add rule inet routelane egress_guard jump quota_stop"));
+
+        let open = render_nft_document(Some(&plan()), None, false);
+        assert!(rules(&open, "quota_stop").is_empty());
+        assert_ne!(p.content_hash(), plan().content_hash());
+        assert!(!serde_json::to_string(&plan()).unwrap().contains("stopped"));
+        let mut hostile = p;
+        hostile.stopped[0].interface = "a; drop".into();
+        assert!(render_ruleset(&hostile, TableMode::Create).is_err());
     }
 
     #[test]
@@ -498,6 +560,7 @@ fn fixture_kernel_plan_with_all_actions() -> KernelPlan {
                 action: CompiledAction::Block,
             },
         ],
+        stopped: vec![],
     }
 }
 

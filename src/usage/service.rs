@@ -1,5 +1,5 @@
 //! User-session sampling and reports. The injected clock returns Unix **seconds**.
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -60,7 +60,21 @@ struct State {
     fast_requested: Option<i64>,
     rates: BTreeMap<LaneId, Rates>,
     mark: Option<FailoverMark>,
+    /// Connections that may be stopped and are open.
+    stoppable: BTreeSet<LaneId>,
+    /// A stop or its end still has to reach the kernel.
+    stop_pending: bool,
 }
+impl State {
+    fn left_before_stop(&self, lane: &LaneId, today: LocalDate) -> Option<u64> {
+        let quota = self.settings.lanes.get(lane)?;
+        quota.left_before_stop(self.store.used_bytes(lane, quota, today), today)
+    }
+}
+
+/// 1 Gbit/s for the 30 seconds between two ordinary samples.
+const QUICK_SAMPLING_BYTES: u64 = 4_000_000_000;
+
 pub struct UsageService {
     state: Mutex<State>,
     settings_path: PathBuf,
@@ -98,6 +112,8 @@ impl UsageService {
                 fast_requested: None,
                 rates: BTreeMap::new(),
                 mark: None,
+                stoppable: BTreeSet::new(),
+                stop_pending: false,
             }),
             settings_path,
             counters,
@@ -357,7 +373,18 @@ impl UsageService {
         let fast = state
             .fast_requested
             .is_some_and(|at| (0..=5).contains(&now.saturating_sub(at)));
-        let mut seconds = if fast { 1 } else { 30 };
+        let today = local_date(now);
+        let near_a_stop = state.stop_pending
+            || state.stoppable.iter().any(|lane| {
+                state
+                    .left_before_stop(lane, today)
+                    .is_some_and(|left| left <= QUICK_SAMPLING_BYTES)
+            });
+        let mut seconds = match (fast, near_a_stop) {
+            (true, _) => 1,
+            (false, true) => 2,
+            (false, false) => 30,
+        };
         if state.store.is_dirty() {
             let until_save = state.last_save.map_or(1, |last| {
                 30i64.saturating_sub(now.saturating_sub(last)).clamp(1, 30) as u64
@@ -366,6 +393,41 @@ impl UsageService {
         }
         Duration::from_secs(seconds)
     }
+    /// Which of `lanes` have to be stopped now.
+    pub fn exhausted(&self, lanes: &BTreeSet<LaneId>) -> BTreeSet<LaneId> {
+        let today = local_date((self.clock)());
+        let state = self.state.lock().unwrap();
+        lanes
+            .iter()
+            .filter(|lane| state.left_before_stop(lane, today) == Some(0))
+            .cloned()
+            .collect()
+    }
+
+    /// When the quota renews next; today's date without one.
+    pub fn next_reset(&self, lane: &LaneId) -> LocalDate {
+        let today = local_date((self.clock)());
+        let state = self.state.lock().unwrap();
+        state
+            .settings
+            .lanes
+            .get(lane)
+            .map_or(today, |quota| next_reset(today, quota.reset_day))
+    }
+
+    /// Tells the sampler which open connections to watch closely, and whether
+    /// a change has not succeeded yet.
+    pub fn watch_stops(&self, stoppable: BTreeSet<LaneId>, pending: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.stoppable = stoppable;
+        state.stop_pending = pending;
+    }
+
+    /// Samples, and follows the stops, without waiting for the interval.
+    pub fn request_sample(&self) {
+        self.sampling.notify_one();
+    }
+
     /// Wakes a sleeping sampler immediately when a detail request starts fast sampling.
     pub async fn sampling_requested(&self) {
         self.sampling.notified().await;

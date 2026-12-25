@@ -61,6 +61,13 @@ pub enum EventKind {
         used: u64,
         limit: u64,
     },
+    /// The connection was stopped because its quota is nearly used up.
+    QuotaStopped {
+        lane_id: LaneId,
+    },
+    QuotaReopened {
+        lane_id: LaneId,
+    },
     StoreRecovered {
         file: String,
     },
@@ -93,7 +100,10 @@ impl EventKind {
             | Self::Failover { .. }
             | Self::Failback { .. } => EventCategory::Transitions,
             Self::RuleApplied { .. } | Self::AddressesAdded { .. } => EventCategory::Rules,
-            Self::QuotaWarning { .. } | Self::QuotaFull { .. } => EventCategory::Quota,
+            Self::QuotaWarning { .. }
+            | Self::QuotaFull { .. }
+            | Self::QuotaStopped { .. }
+            | Self::QuotaReopened { .. } => EventCategory::Quota,
         }
     }
 }

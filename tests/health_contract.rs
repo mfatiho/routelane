@@ -106,6 +106,7 @@ fn gatewayless_plan() -> KernelPlan {
             failure_policy: LaneFailurePolicy::Inactive,
         }],
         rules: vec![],
+        stopped: vec![],
     }
 }
 

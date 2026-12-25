@@ -1208,6 +1208,7 @@ mod tests {
             profile_id: "work".into(),
             lanes: vec![],
             rules: vec![],
+            stopped: vec![],
         }
         .content_hash();
         DaemonResponse::success(

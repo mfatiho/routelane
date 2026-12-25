@@ -1,6 +1,8 @@
 use routelane::domain::Profile;
 use routelane::ipc::{DaemonEvent, DaemonRequest, DaemonResponse, DaemonStatus, IpcError};
 
+// Few of these exist at a time; boxing would only save bytes in a queue.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum UiToDaemon {
     Request(UiRequest),

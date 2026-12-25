@@ -872,6 +872,7 @@ mod tests {
                 failure_policy: LaneFailurePolicy::Inactive,
             }],
             rules: vec![],
+            stopped: vec![],
         }
     }
 

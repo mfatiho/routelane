@@ -181,6 +181,7 @@ pub(super) fn compile_profile_inner(
         profile_id: profile.id.clone(),
         lanes: lane_plans,
         rules: compiled_rules,
+        stopped: vec![],
     })
 }
 

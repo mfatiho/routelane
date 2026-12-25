@@ -317,6 +317,19 @@ async fn status_text_names_sites_whose_name_can_leak() {
 }
 
 #[tokio::test]
+async fn status_text_names_stopped_connections() {
+    let runtime = TempDir::new().unwrap();
+    let mut status = applied_status();
+    status.primary.stopped.insert("vinn".into());
+    serve_once(runtime.path(), |_| {}, Ok(DaemonResult::Status(status))).await;
+    let output = run_cli(runtime.path(), &["status"]).await;
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "state=Healthy generation=7 applied_profile=work\nprimary phase=Inactive\nquota_stop stopped=vinn\n"
+    );
+}
+
+#[tokio::test]
 async fn status_text_reports_preferred_and_effective_exit_per_family() {
     use routelane::backend::{
         FamilyExit, FamilyPair, PrimaryDecision, RuntimePhase, RuntimeStatus,
@@ -805,14 +818,15 @@ async fn local_network_warning_requires_acknowledgement() {
 async fn site_options_require_acknowledgement() {
     let site = r#"[{"id":"site","enabled":true,"priority":10,"source":"Any","target":{"Domain":"site.example"},"action":{"Route":"vpn"}}]"#;
     for (option, disclosure) in [
-        ("automatic_addresses", "automatic addresses"),
-        ("rule_dns", "vpn: site.example"),
+        ("\"automatic_addresses\":true", "automatic addresses"),
+        ("\"rule_dns\":true", "vpn: site.example"),
+        ("\"quota_stop\":[\"vpn\"]", "quota stop"),
     ] {
         let runtime = TempDir::new().unwrap();
         let config = runtime.path().join("profile.json");
         let document = v4_profile_json("PreserveSystem", site).replace(
             "\"automatic_failover\":true",
-            &format!("\"automatic_failover\":true,\"{option}\":true"),
+            &format!("\"automatic_failover\":true,{option}"),
         );
         write_private(&config, document);
         let server = serve_sequence(runtime.path(), vec![preview_step("work", vec![])]).await;
@@ -991,6 +1005,7 @@ async fn explain_names_the_exit_rule_and_disagreeing_dns() {
             addresses: vec![address(answer)],
         })
         .into(),
+        stopped: ["vinn".into()].into(),
     };
     serve_once(
         runtime.path(),
@@ -1009,7 +1024,7 @@ async fn explain_names_the_exit_rule_and_disagreeing_dns() {
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     for expected in [
-        "192.0.2.1 exit=wwan0 rule=rule-1\n",
+        "192.0.2.1 exit=wwan0 (stopped) rule=rule-1\n",
         "198.51.100.9 exit=system rule=- (not in the current system answer)",
         "dns eth0: 198.51.100.9",
     ] {
