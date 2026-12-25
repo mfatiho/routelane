@@ -54,6 +54,12 @@ generation. State journals are private root-owned files under `/run/routelane`.
 The helper is activated through system D-Bus; it has no enable/install target
 and is not intended to be started directly.
 
+Any local user may ask the helper whether routing is active. The rules (sites,
+addresses, applications) are shown only to the user who enabled routing and to
+root, and the change signal on the system bus carries no policy details. The
+helper moves only processes that run entirely as the requesting user. The
+permanent security rules are in `AGENTS.md`.
+
 Inspection never replays a journal or changes kernel resources, even after an
 interrupted transaction. Recovery is deferred to an authorized mutating call.
 The runtime journal survives a helper service restart, but not a reboot.

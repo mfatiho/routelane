@@ -219,10 +219,10 @@ pub fn open_site_check(
                         shown.replace(Some(result));
                     }
                     Err(error) => {
-                        let message = if error.code == "DAEMON_RESOLUTION_FAILED" {
-                            site.no_answer
-                        } else {
-                            texts.ux.request_failed
+                        let message = match error.code.as_str() {
+                            "DAEMON_RESOLUTION_FAILED" => site.no_answer,
+                            "DAEMON_OTHER_USER_ACTIVE" => site.other_user,
+                            _ => texts.ux.request_failed,
                         };
                         reply_form.error(message, &entry);
                     }

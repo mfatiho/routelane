@@ -117,6 +117,15 @@ impl RuntimeStatus {
             unmatched_traffic: None,
         }
     }
+
+    /// What every local user may receive as a broadcast: that something
+    /// changed. The owner reads the details with Inspect.
+    pub fn announcement(&self) -> Self {
+        Self {
+            phase: self.phase,
+            ..Self::inactive(self.generation)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

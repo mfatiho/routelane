@@ -24,6 +24,17 @@ impl Notifier for SessionNotifier {
         });
     }
 }
+/// Many servers read the body as markup, and connection names come from outside
+/// (a Wi-Fi network chooses its own name).
+fn body_text(body: &str, capabilities: &[String]) -> String {
+    if !capabilities.iter().any(|name| name == "body-markup") {
+        return body.to_owned();
+    }
+    body.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 async fn send(summary: &str, body: &str) -> zbus::Result<()> {
     let connection = zbus::Connection::session().await?;
     let proxy = zbus::Proxy::new(
@@ -33,6 +44,8 @@ async fn send(summary: &str, body: &str) -> zbus::Result<()> {
         "org.freedesktop.Notifications",
     )
     .await?;
+    let capabilities: Vec<String> = proxy.call("GetCapabilities", &()).await?;
+    let body = body_text(body, &capabilities);
     let hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
     let _: u32 = proxy
         .call(
@@ -42,7 +55,7 @@ async fn send(summary: &str, body: &str) -> zbus::Result<()> {
                 0u32,
                 "network-transmit-receive-symbolic",
                 summary,
-                body,
+                body.as_str(),
                 Vec::<&str>::new(),
                 hints,
                 -1i32,
@@ -140,6 +153,17 @@ fn gb(bytes: u64, language: Language, trim: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_connection_name_cannot_add_markup_to_a_notification() {
+        let name = "<a href=\"https://site.example\">Wi-Fi</a> & co";
+        let markup = ["actions".to_owned(), "body-markup".to_owned()];
+        assert_eq!(
+            body_text(name, &markup),
+            "&lt;a href=\"https://site.example\"&gt;Wi-Fi&lt;/a&gt; &amp; co"
+        );
+        // A plain-text server shows the text as it is.
+        assert_eq!(body_text(name, &markup[..1]), name);
+    }
     #[test]
     fn turkish_percent_suffix_follows_the_spoken_number() {
         for (n, suffix) in [

@@ -776,6 +776,32 @@ async fn explaining_a_site_reports_every_answer_and_changes_nothing() {
     assert_eq!(helper.0.lock().unwrap().activations, 1);
 }
 
+/// The helper hides another user's rules: this daemon must not read that as
+/// "no rule", and an authorized switch-off must still work.
+#[tokio::test]
+async fn another_users_routing_is_not_explained_as_having_no_rules() {
+    let helper = RuntimeHelper::default();
+    service(helper.clone(), MemoryConfig::default())
+        .apply_profile(profile())
+        .await
+        .unwrap();
+    {
+        let mut state = helper.0.lock().unwrap();
+        let plan = state.live.as_mut().unwrap();
+        plan.rules.clear();
+        let shown = plan.content_hash();
+        let grant = state.runtime.grant.as_mut().unwrap();
+        grant.owner_uid = 424_242;
+        grant.policy_hash = shown;
+    }
+    let other = service(helper.clone(), MemoryConfig::default());
+    let error = other.explain_destination("192.0.2.1").await.unwrap_err();
+    assert_eq!(error.code(), "DAEMON_OTHER_USER_ACTIVE");
+    assert!(other.state().await.applied.is_some());
+    other.deactivate().await.unwrap();
+    assert!(helper.0.lock().unwrap().live.is_none());
+}
+
 #[tokio::test]
 async fn helper_transition_updates_status_without_gui() {
     let helper = RuntimeHelper::default();

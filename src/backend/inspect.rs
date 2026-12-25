@@ -133,6 +133,13 @@ impl KernelSnapshot {
         self
     }
 
+    /// Follows a plan that is shown in part, so ownership still pairs with it.
+    pub(crate) fn rename_nft_plan(&mut self, from: PlanHash, to: PlanHash) {
+        if self.nft_plan_hash == Some(from) {
+            self.nft_plan_hash = Some(to);
+        }
+    }
+
     pub fn has_nft_table(&self, family: &str, name: &str) -> bool {
         self.nft_tables
             .contains(&(family.to_owned(), name.to_owned()))

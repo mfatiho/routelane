@@ -163,7 +163,8 @@ done
 [ "$(probe)" = "peer=10.10.3.2" ] || fail "new flow did not use the backup"
 say "carrier loss failed over to lane-c with no authorization; new flow source 10.10.3.2"
 sleep 1; kill $WAITER 2>/dev/null; wait $WAITER 2>/dev/null || true
-grep 'RuntimeChanged' /tmp/routelane-signal.json | grep -q 'lane-c' && say "non-root $TESTUSER received RuntimeChanged: $(grep RuntimeChanged /tmp/routelane-signal.json | head -1 | cut -c1-160)" || fail "no RuntimeChanged delivered to $TESTUSER: $(cat /tmp/routelane-signal.json)"
+grep 'RuntimeChanged' /tmp/routelane-signal.json | grep -q 'lane-' && fail "RuntimeChanged broadcasts policy details: $(cat /tmp/routelane-signal.json)"
+grep -q 'RuntimeChanged' /tmp/routelane-signal.json && say "non-root $TESTUSER received RuntimeChanged: $(grep RuntimeChanged /tmp/routelane-signal.json | head -1 | cut -c1-160)" || fail "no RuntimeChanged delivered to $TESTUSER: $(cat /tmp/routelane-signal.json)"
 denied() { # label, command...
     label=$1; shift
     if OUT=$("$@" 2>&1); then fail "$label accepted without authorization"; fi
@@ -174,6 +175,10 @@ ip -n "$NS_C" link add "rl${TOK}x" type dummy
 ip -n "$NS_C" link set "rl${TOK}x" up
 denied "lane expansion" as_user $BUS call $DEST ActivateRuntime s "$(activation '["lane-c"]' "rl${TOK}x")"
 denied "foreign UID" sudo -u "$OTHERUSER" $BUS call $DEST ActivateRuntime s "$(activation '["lane-c"]')"
+FOREIGN=$(sudo -u "$OTHERUSER" $BUS call $DEST Inspect)
+[ "$(echo "$FOREIGN" | field applied_plan.rules)" = "[]" ] || fail "Inspect shows the rules to $OTHERUSER: $FOREIGN"
+[ "$(echo "$FOREIGN" | field generation)" = "$(as_user $BUS call $DEST Inspect | field generation)" ] || fail "Inspect hides the active generation from $OTHERUSER"
+denied "foreign UID address extension" sudo -u "$OTHERUSER" $BUS call $DEST ExtendAddresses s '{}'
 denied "foreign UID cleanup" sudo -u "$OTHERUSER" $BUS call $DEST Cleanup
 EFFECTIVE=$(as_user $BUS call $DEST Inspect | field runtime.decision.effective.v4)
 [ "$EFFECTIVE" = '{"Lane": "lane-c"}' ] || fail "a denied request changed the runtime: $EFFECTIVE"

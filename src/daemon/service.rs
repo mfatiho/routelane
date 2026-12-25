@@ -689,6 +689,15 @@ where
         let (plan, lanes) = {
             let state = self.state.lock().await;
             let plan = state.applied.as_ref().map(|applied| applied.plan().clone());
+            if state.applied_profile.is_none()
+                && plan.as_ref().is_some_and(|plan| plan.rules.is_empty())
+                && belongs_to_another_user(&state.primary, effective_uid())
+            {
+                return Err(DaemonError::new(
+                    "DAEMON_OTHER_USER_ACTIVE",
+                    "another user enabled routing; its rules are visible only to that user",
+                ));
+            }
             let lanes = match (&plan, &state.desired) {
                 (Some(plan), _) => plan
                     .lanes
@@ -2314,6 +2323,15 @@ fn runtime_call_error(operation: &str, error: zbus::Error) -> DaemonError {
     } else {
         helper_call_error(operation, error)
     }
+}
+
+/// The helper hides the rules of a policy that another user armed.
+fn belongs_to_another_user(runtime: &RuntimeStatus, uid: u32) -> bool {
+    uid != 0
+        && runtime
+            .grant
+            .as_ref()
+            .is_some_and(|grant| grant.owner_uid != uid)
 }
 
 fn helper_call_error(operation: &str, error: zbus::Error) -> DaemonError {

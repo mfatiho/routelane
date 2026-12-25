@@ -23,6 +23,12 @@ ProtectControlGroups=yes
 # Only the dedicated application subtree is writable; the rest stays read-only.
 ReadWritePaths=-/sys/fs/cgroup/routelane.apps
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
+# Kernel features that neither the helper nor ip/nft use.
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
 # Mark-aware reverse-path filtering: the helper writes only a selected lane
 # interface's src_valid_mark below this path (never all/default); every other
 # kernel tunable stays read-only under ProtectKernelTunables=yes.

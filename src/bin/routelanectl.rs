@@ -32,7 +32,7 @@ async fn main() {
             code
         }
         Err(error) => {
-            eprintln!("{}", bounded(&error.message));
+            eprintln!("{}", printable(&bounded(&error.message)));
             error.code
         }
     };
@@ -338,7 +338,7 @@ fn validate_profile_identities(document: &ConfigV4) -> Result<(), CliError> {
 
 fn format_result(result: DaemonResult, output: OutputFormat) -> Result<String, CliError> {
     match (output, result) {
-        (OutputFormat::StatusText, DaemonResult::Status(status)) => Ok(format!(
+        (OutputFormat::StatusText, DaemonResult::Status(status)) => Ok(printable(&format!(
             "state={:?} generation={} applied_profile={}\n{}",
             status.health.state,
             status.generation,
@@ -348,14 +348,14 @@ fn format_result(result: DaemonResult, output: OutputFormat) -> Result<String, C
                 .map(|id| id.as_str())
                 .unwrap_or("-"),
             primary_summary(&status.primary)
-        )),
+        ))),
         (OutputFormat::StatusJson, DaemonResult::Status(status)) => serde_json::to_string(&status)
             .map_err(|error| CliError::daemon(format!("IPC_JSON_ENCODE_FAILED: {error}"))),
         (OutputFormat::Applied, DaemonResult::Applied(result)) => {
             Ok(format!("applied generation={}", result.generation))
         }
         (OutputFormat::DestinationText, DaemonResult::Destination(report)) => {
-            Ok(destination_text(&report))
+            Ok(printable(&destination_text(&report)))
         }
         (OutputFormat::DestinationJson, DaemonResult::Destination(report)) => {
             serde_json::to_string(&report)
@@ -440,6 +440,18 @@ fn bounded(message: &str) -> String {
     }
 }
 
+/// Names in a profile or from the network may hold terminal control codes that
+/// could hide a warning. Only line breaks and tabs keep their effect.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => char::REPLACEMENT_CHARACTER,
+            c => c,
+        })
+        .collect()
+}
+
 struct CliError {
     code: i32,
     message: String,
@@ -465,5 +477,18 @@ impl CliError {
             code: EXIT_DAEMON,
             message: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::printable;
+
+    #[test]
+    fn printed_names_cannot_control_the_terminal() {
+        assert_eq!(
+            printable("rule '\u{1b}[2J\r\u{9b}8m' matches\n\tall"),
+            "rule '\u{fffd}[2J\u{fffd}\u{fffd}8m' matches\n\tall"
+        );
     }
 }

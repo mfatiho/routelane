@@ -269,6 +269,11 @@ fn service_keeps_kernel_tunable_protection() {
         "ProtectSystem=strict",
         "ProtectKernelModules=yes",
         "ProtectControlGroups=yes",
+        "LockPersonality=yes",
+        "MemoryDenyWriteExecute=yes",
+        "RestrictRealtime=yes",
+        "RestrictSUIDSGID=yes",
+        "SystemCallArchitectures=native",
     ] {
         assert!(unit.contains(key), "{key}");
     }

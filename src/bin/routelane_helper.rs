@@ -87,10 +87,11 @@ impl DbusHelper2 {
         let uid = self
             .caller_uid(header.sender().map(|sender| sender.as_str()))
             .await?;
+        let caller = self.core.caller_turn(uid).await;
         let started = self.started;
         let result = self
             .core
-            .extend_addresses(extension_json, uid, move || {
+            .extend_addresses(extension_json, &caller, move || {
                 capture_system_topology()
                     .map(|snapshot| (snapshot, started.elapsed()))
                     .map_err(|error| error.to_string())
@@ -104,8 +105,11 @@ impl DbusHelper2 {
                 serialize_response(&response)
             }
             Err(error) => {
+                // A refused caller or request changed nothing to recover from.
                 // A full channel already holds a wake-up.
-                let _ = self.monitor.try_send(MonitorEvent::Changed);
+                if matches!(error, ServiceError::Backend(_)) {
+                    let _ = self.monitor.try_send(MonitorEvent::Changed);
+                }
                 Err(to_fdo_error(error))
             }
         }
@@ -132,8 +136,9 @@ impl DbusHelper2 {
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<String> {
-        inspect_with_observed_networks(&self.core, header.sender().map(|sender| sender.as_str()))
-            .await
+        let sender = header.sender().map(|sender| sender.as_str());
+        let uid = resolve_caller_uid(&self.authorizer, sender).await?;
+        inspect_with_observed_networks(&self.core, uid).await
     }
 
     async fn cleanup(
@@ -189,17 +194,24 @@ impl DbusHelper2 {
     }
 
     async fn caller_uid(&self, sender: Option<&str>) -> zbus::fdo::Result<u32> {
-        let sender =
-            sender.ok_or_else(|| zbus::fdo::Error::AccessDenied("missing sender".to_owned()))?;
-        self.authorizer
-            .caller_uid(sender)
-            .await
-            .map_err(|error| zbus::fdo::Error::AccessDenied(error.to_string()))
+        resolve_caller_uid(&self.authorizer, sender).await
     }
 }
 
+async fn resolve_caller_uid(
+    authorizer: &SystemPolkitAuthorizer,
+    sender: Option<&str>,
+) -> zbus::fdo::Result<u32> {
+    let sender =
+        sender.ok_or_else(|| zbus::fdo::Error::AccessDenied("missing sender".to_owned()))?;
+    authorizer
+        .caller_uid(sender)
+        .await
+        .map_err(|error| zbus::fdo::Error::AccessDenied(error.to_string()))
+}
+
 async fn announce(emitter: &SignalEmitter<'_>, status: &RuntimeStatus) {
-    if let Ok(json) = serde_json::to_string(status) {
+    if let Ok(json) = serde_json::to_string(&status.announcement()) {
         if let Err(error) = DbusHelper2::runtime_changed(emitter, &json).await {
             eprintln!("routelane-helper could not announce runtime status: {error}");
         }
@@ -209,11 +221,10 @@ async fn announce(emitter: &SignalEmitter<'_>, status: &RuntimeStatus) {
 /// Read-only Inspect plus the directly connected networks from a fresh root
 /// topology capture (off the async worker). A failed or unobserved capture
 /// leaves them `None`, so a preview can never present unknown facts as safe.
-async fn inspect_with_observed_networks(
-    core: &HelperCore,
-    sender: Option<&str>,
-) -> zbus::fdo::Result<String> {
-    let mut response = core.inspect(sender).await.map_err(to_fdo_error)?;
+async fn inspect_with_observed_networks(core: &HelperCore, uid: u32) -> zbus::fdo::Result<String> {
+    // Held across the topology capture, which is as costly as the inspection.
+    let caller = core.caller_turn(uid).await;
+    let mut response = core.inspect(&caller).await.map_err(to_fdo_error)?;
     match capture_topology().await {
         Ok(topology) if topology.is_observed() => {
             response.observed_connected_networks = Some(topology.connected_networks());
@@ -376,8 +387,9 @@ impl DbusHelper {
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<String> {
-        inspect_with_observed_networks(&self.core, header.sender().map(|sender| sender.as_str()))
-            .await
+        let sender = header.sender().map(|sender| sender.as_str());
+        let uid = resolve_caller_uid(&self.authorizer, sender).await?;
+        inspect_with_observed_networks(&self.core, uid).await
     }
 
     async fn restore_plan(
@@ -466,14 +478,17 @@ impl DbusHelper {
         executable_path: &str,
         #[zbus(header)] header: zbus::message::Header<'_>,
     ) -> zbus::fdo::Result<String> {
+        let sender = header.sender().map(|sender| sender.as_str());
         self.core
-            .authorize_mutation(header.sender().map(|sender| sender.as_str()))
+            .authorize_mutation(sender)
             .await
             .map_err(to_fdo_error)?;
+        let uid = resolve_caller_uid(&self.authorizer, sender).await?;
         self.cgroups
             .adopt(
                 &routelane::domain::RuleId::from(rule_id),
                 &ProcessIdentity::new(pid, start_time, executable_path.into()),
+                uid,
             )
             .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
         serialize_response(&serde_json::json!({"adopted": true}))
@@ -645,7 +660,7 @@ async fn run_root_integration_stdio() -> Result<(), Box<dyn std::error::Error>> 
                 .map(|response| serde_json::json!({"ok": response}))
                 .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()})),
             Ok(RootIntegrationRequest::Inspect) => service
-                .inspect(Some(TEST_SENDER))
+                .inspect(&service.caller_turn(0).await)
                 .await
                 .map(|response| serde_json::json!({"ok": response}))
                 .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()})),
@@ -736,11 +751,15 @@ async fn run_root_integration_stdio() -> Result<(), Box<dyn std::error::Error>> 
                 uid,
                 now_ms,
             }) => service
-                .extend_addresses(&extension_json, uid, move || {
-                    capture_system_topology()
-                        .map(|snapshot| (snapshot, std::time::Duration::from_millis(now_ms)))
-                        .map_err(|error| error.to_string())
-                })
+                .extend_addresses(
+                    &extension_json,
+                    &service.caller_turn(uid).await,
+                    move || {
+                        capture_system_topology()
+                            .map(|snapshot| (snapshot, std::time::Duration::from_millis(now_ms)))
+                            .map_err(|error| error.to_string())
+                    },
+                )
                 .await
                 .map(|response| serde_json::json!({"ok": response}))
                 .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()})),

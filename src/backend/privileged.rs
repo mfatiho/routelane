@@ -5564,6 +5564,34 @@ pub struct InspectResponse {
 }
 
 impl InspectResponse {
+    /// The response `uid` may see. The bus lets every local user call Inspect,
+    /// but the rules name the sites and applications of the user who armed the
+    /// policy. Another user still learns that routing is active and through
+    /// which lanes, in a response that stays consistent with itself, so an
+    /// authorized cleanup or takeover keeps working.
+    fn visible_to(mut self, uid: u32) -> Self {
+        let owner = self.runtime.grant.as_ref().map(|grant| grant.owner_uid);
+        if uid == 0 || owner == Some(uid) {
+            return self;
+        }
+        self.applied_profile_hash = None;
+        if let Some(plan) = &mut self.applied_plan {
+            let full = plan.content_hash();
+            plan.rules.clear();
+            let shown = plan.content_hash();
+            self.snapshot.rename_nft_plan(full, shown);
+            self.plan_hash = self.plan_hash.map(|_| shown);
+            if let Some(grant) = &mut self.runtime.grant {
+                grant.policy_hash = shown;
+            }
+        }
+        if let Some(error) = &mut self.runtime.last_error {
+            // Kernel tool output can quote a rule.
+            *error = "details are visible to the user who enabled routing".to_owned();
+        }
+        self
+    }
+
     /// No plan and no runtime authority: never activated, or cleaned up.
     pub fn holds_nothing(&self) -> bool {
         self.applied_plan.is_none() && self.runtime.grant.is_none()
@@ -5733,6 +5761,15 @@ impl std::error::Error for ServiceError {}
 pub struct PrivilegedService<A, B> {
     authorizer: A,
     backend: Arc<Mutex<B>>,
+    turns: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// One caller's turn for a method that asks no authorization. Such a method
+/// still runs `ip` and `nft` and takes the backend lock, so without turns any
+/// local user could queue enough calls to hold up a failover.
+pub struct CallerTurn {
+    uid: u32,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl<A, B> PrivilegedService<A, B>
@@ -5744,6 +5781,23 @@ where
         Self {
             authorizer,
             backend: Arc::new(Mutex::new(backend)),
+            turns: Mutex::default(),
+        }
+    }
+
+    /// Waits until `uid`, the resolved bus caller, has no other call running.
+    pub async fn caller_turn(&self, uid: u32) -> CallerTurn {
+        let turn = {
+            let mut turns = self
+                .turns
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+            Arc::clone(turns.entry(uid).or_default())
+        };
+        CallerTurn {
+            uid,
+            _turn: turn.lock_owned().await,
         }
     }
 
@@ -5770,8 +5824,10 @@ where
         self.run_backend(move |backend| backend.apply(&plan)).await
     }
 
-    pub async fn inspect(&self, _sender: Option<&str>) -> Result<InspectResponse, ServiceError> {
-        self.run_backend(PrivilegedBackend::inspect).await
+    pub async fn inspect(&self, caller: &CallerTurn) -> Result<InspectResponse, ServiceError> {
+        self.run_backend(PrivilegedBackend::inspect)
+            .await
+            .map(|response| response.visible_to(caller.uid))
     }
 
     pub async fn restore_plan(
@@ -5867,9 +5923,15 @@ where
     pub async fn extend_addresses(
         &self,
         extension_json: &str,
-        uid: u32,
+        caller: &CallerTurn,
         observe: impl FnOnce() -> Result<(TopologySnapshot, Duration), String> + Send + 'static,
     ) -> Result<AddressExtensionResponse, ServiceError> {
+        // Before the request is even parsed: only the grant's owner may ask.
+        let uid = caller.uid;
+        let owner = self.runtime_status().await?.grant;
+        if owner.is_none_or(|grant| grant.owner_uid != uid) {
+            return Err(ServiceError::Authorization(AuthorizationError::Denied));
+        }
         if extension_json.len() > super::MAX_EXTENSION_JSON_BYTES {
             return Err(ServiceError::PlanTooLarge {
                 actual: extension_json.len(),
@@ -9853,6 +9915,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_extension_checks_its_caller_before_reading_the_request() {
+        let (service, events) = fixture_service(Ok(()));
+        let error = service
+            .extend_addresses("{not valid json", &service.caller_turn(1001).await, || {
+                panic!("a foreign caller must not cause a topology capture")
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ServiceError::Authorization(AuthorizationError::Denied)
+        );
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_user_cannot_queue_unauthorized_calls_ahead_of_others() {
+        let (service, _) = fixture_service(Ok(()));
+        let soon = Duration::from_millis(50);
+        let first = service.caller_turn(1001).await;
+        assert!(
+            tokio::time::timeout(soon, service.caller_turn(1001))
+                .await
+                .is_err(),
+            "the same user waits"
+        );
+        let other = tokio::time::timeout(soon, service.caller_turn(1000)).await;
+        assert!(other.is_ok(), "another user does not");
+        drop(first);
+        tokio::time::timeout(soon, service.caller_turn(1001))
+            .await
+            .expect("the next turn follows");
+        drop(other);
+        drop(service.caller_turn(7).await);
+        assert_eq!(service.turns.lock().unwrap().len(), 1, "idle users go");
+    }
+
+    #[test]
+    fn another_user_sees_active_routing_but_not_whose_sites_it_routes() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_site(&fixture, true);
+        let full = backend.inspect().unwrap();
+        for uid in [0, 1000] {
+            assert_eq!(full.clone().visible_to(uid), full);
+        }
+
+        let seen = full.clone().visible_to(1001);
+        let json = serde_json::to_string(&seen).unwrap();
+        for secret in [
+            "203.0.113.1".to_owned(),
+            serde_json::to_value(full.applied_profile_hash.unwrap())
+                .unwrap()
+                .to_string(),
+            serde_json::to_value(full.runtime.grant.as_ref().unwrap().policy_hash)
+                .unwrap()
+                .to_string(),
+        ] {
+            assert!(!json.contains(&secret), "{secret} in {json}");
+        }
+        // Still a consistent state for the other user's own daemon.
+        let plan = seen.applied_plan.as_ref().unwrap();
+        assert_eq!(plan.lanes, full.applied_plan.as_ref().unwrap().lanes);
+        assert_eq!(seen.generation, full.generation);
+        assert_eq!(seen.plan_hash, Some(plan.content_hash()));
+        assert_eq!(seen.runtime.phase, full.runtime.phase);
+        assert_eq!(
+            crate::health::evaluate_health(Some(plan), &seen.snapshot),
+            crate::health::evaluate_health(full.applied_plan.as_ref(), &full.snapshot)
+        );
+    }
+
+    #[test]
+    fn the_broadcast_says_only_that_something_changed() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_site(&fixture, true);
+        let mut status = backend.runtime_status().unwrap();
+        status.last_error = Some("203.0.113.1".into());
+        let announced = status.announcement();
+        assert_eq!(announced.generation, status.generation);
+        assert_eq!(announced.phase, status.phase);
+        assert_eq!(
+            (announced.grant, announced.decision, announced.last_error),
+            (None, None, None)
+        );
+    }
+
+    #[tokio::test]
     async fn inspect_is_read_only_while_cleanup_and_restore_require_authorization() {
         let (denied, denied_events) = fixture_service(Err(AuthorizationError::Challenge));
         let failed_candidate = {
@@ -9861,7 +10010,10 @@ mod tests {
             serde_json::to_string(&plan).unwrap()
         };
         let previous = serde_json::to_string(&fixture_valid_plan()).unwrap();
-        denied.inspect(None).await.unwrap();
+        denied
+            .inspect(&denied.caller_turn(1000).await)
+            .await
+            .unwrap();
         assert_eq!(
             denied.cleanup(Some(":1.42")).await,
             Err(ServiceError::Authorization(AuthorizationError::Challenge))
@@ -9878,7 +10030,10 @@ mod tests {
         );
 
         let (allowed, allowed_events) = fixture_service(Ok(()));
-        allowed.inspect(None).await.unwrap();
+        allowed
+            .inspect(&allowed.caller_turn(1000).await)
+            .await
+            .unwrap();
         allowed.cleanup(Some(":1.42")).await.unwrap();
         assert_eq!(
             allowed

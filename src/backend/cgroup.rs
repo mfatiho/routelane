@@ -122,9 +122,16 @@ impl ApplicationCgroupManager {
         Ok(path)
     }
 
-    pub fn adopt(&self, rule_id: &RuleId, identity: &ProcessIdentity) -> Result<(), CgroupError> {
+    /// Moves a process of `owner_uid`, the bus caller: the helper runs as root
+    /// and must not move another user's or a system process on request.
+    pub fn adopt(
+        &self,
+        rule_id: &RuleId,
+        identity: &ProcessIdentity,
+        owner_uid: u32,
+    ) -> Result<(), CgroupError> {
         let path = self.rule_path(rule_id)?;
-        if !self.matches_process(identity) {
+        if !self.matches_process(identity) || !self.runs_as(identity.pid, owner_uid) {
             return Err(CgroupError::ProcessIdentityMismatch { pid: identity.pid });
         }
         let mut control = OpenOptions::new()
@@ -226,6 +233,20 @@ impl ApplicationCgroupManager {
         Ok(self.root.join(name))
     }
 
+    /// Every UID of the process (real, effective, saved, filesystem) counts: a
+    /// set-user-ID program is not simply the caller's own process.
+    fn runs_as(&self, pid: u32, uid: u32) -> bool {
+        let path = self.proc_root.join(pid.to_string()).join("status");
+        let Ok(status) = fs::read_to_string(path) else {
+            return false;
+        };
+        let Some(uids) = status.lines().find_map(|line| line.strip_prefix("Uid:")) else {
+            return false;
+        };
+        let uids = uids.split_whitespace().collect::<Vec<_>>();
+        uids.len() == 4 && uids.iter().all(|value| value.parse() == Ok(uid))
+    }
+
     fn matches_process(&self, identity: &ProcessIdentity) -> bool {
         let path = self.proc_root.join(identity.pid.to_string());
         let Ok(executable_path) = fs::read_link(path.join("exe")) else {
@@ -251,7 +272,8 @@ fn delegation_targets(path: &Path) -> [PathBuf; 2] {
 fn chown(path: &Path, owner_uid: u32) -> Result<(), CgroupError> {
     let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| CgroupError::Io("cgroup path contains an interior NUL byte".to_owned()))?;
-    let result = unsafe { libc::chown(path.as_ptr(), owner_uid, owner_uid) };
+    // The group stays root's: a UID says nothing about the group with its number.
+    let result = unsafe { libc::chown(path.as_ptr(), owner_uid, libc::gid_t::MAX) };
     if result == 0 {
         Ok(())
     } else {
@@ -278,7 +300,7 @@ mod tests {
     #[test]
     fn adoption_rejects_pid_when_executable_or_start_time_differs() {
         let fixture = Fixture::new();
-        fixture.process(42, 100, "/usr/bin/browser");
+        fixture.process(42, 100, "/usr/bin/browser", [1000; 4]);
         let manager = fixture.manager();
         manager.prepare(&RuleId::from("browser"), 1000).unwrap();
 
@@ -286,10 +308,35 @@ mod tests {
             .adopt(
                 &RuleId::from("browser"),
                 &ProcessIdentity::new(42, 101, PathBuf::from("/usr/bin/browser")),
+                1000,
             )
             .unwrap_err();
 
         assert_eq!(error, CgroupError::ProcessIdentityMismatch { pid: 42 });
+    }
+
+    #[test]
+    fn adoption_moves_only_processes_that_run_entirely_as_the_caller() {
+        let fixture = Fixture::new();
+        fixture.process(42, 100, "/usr/bin/browser", [1000; 4]);
+        fixture.process(43, 100, "/usr/bin/browser", [1001; 4]);
+        fixture.process(44, 100, "/usr/bin/browser", [0; 4]);
+        fixture.process(45, 100, "/usr/bin/browser", [1000, 0, 0, 0]);
+        let manager = fixture.manager();
+        let rule = RuleId::from("browser");
+        manager.prepare(&rule, 1000).unwrap();
+        let adopt = |pid| {
+            let identity = ProcessIdentity::new(pid, 100, PathBuf::from("/usr/bin/browser"));
+            manager.adopt(&rule, &identity, 1000)
+        };
+
+        adopt(42).unwrap();
+        for pid in [43, 44, 45] {
+            assert_eq!(
+                adopt(pid),
+                Err(CgroupError::ProcessIdentityMismatch { pid })
+            );
+        }
     }
 
     #[test]
@@ -395,13 +442,21 @@ mod tests {
             ApplicationCgroupManager::for_test(self.root.join("cgroup"), self.proc_root.clone())
         }
 
-        fn process(&self, pid: u32, start_time: u64, executable: &str) {
+        fn process(&self, pid: u32, start_time: u64, executable: &str, uids: [u32; 4]) {
             let path = self.proc_root.join(pid.to_string());
             fs::create_dir_all(&path).unwrap();
             std::os::unix::fs::symlink(executable, path.join("exe")).unwrap();
+            let [real, effective, saved, filesystem] = uids;
+            fs::write(
+                path.join("status"),
+                format!(
+                    "Name:\tbrowser\nUid:\t{real}\t{effective}\t{saved}\t{filesystem}\nGid:\t7\t7\t7\t7\n"
+                ),
+            )
+            .unwrap();
             fs::write(
                 path.join("stat"),
-                format!("{pid} (browser) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {start_time}"),
+                format!("{pid} (browser) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {start_time}"),
             )
             .unwrap();
         }
