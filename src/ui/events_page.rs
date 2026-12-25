@@ -3,7 +3,7 @@ use routelane::{
     config::Language,
     domain::{LaneId, RuleId},
     usage::{
-        events::{EventKind, UsageEvent},
+        events::{EventCategory, EventKind, UsageEvent},
         notify::turkish_percent_suffix,
     },
 };
@@ -19,6 +19,9 @@ pub struct EventText {
     pub title: String,
     pub time: String,
     pub detail: Option<String>,
+    pub category: EventCategory,
+    /// Something needs the user, as opposed to a completed change.
+    pub problem: bool,
 }
 impl EventNames {
     pub fn from_profile(profile: &routelane::domain::Profile) -> Self {
@@ -71,18 +74,18 @@ pub fn event_text(
             message,
             rolled_back,
         } => {
+            let (title, rollback) = match rolled_back {
+                Some(true) => (u.event_apply_failed, "ok"),
+                Some(false) => (u.event_apply_failed_no_rollback, "failed"),
+                None => (u.event_apply_failed_unconfirmed, "unconfirmed"),
+            };
             detail = Some(
                 u.event_error_detail
                     .replace("{code}", code)
                     .replace("{message}", message)
-                    .replace("{rollback}", if *rolled_back { "ok" } else { "failed" }),
+                    .replace("{rollback}", rollback),
             );
-            if *rolled_back {
-                u.event_apply_failed
-            } else {
-                u.event_apply_failed_no_rollback
-            }
-            .to_owned()
+            title.to_owned()
         }
         EventKind::QuotaWarning {
             lane_id,
@@ -157,6 +160,14 @@ pub fn event_text(
         title,
         time,
         detail,
+        category: event.kind.category(),
+        problem: matches!(
+            event.kind,
+            EventKind::ApplyFailed { .. }
+                | EventKind::Blocked { .. }
+                | EventKind::QuotaFull { .. }
+                | EventKind::RuntimeAttention { .. }
+        ),
     }
 }
 
@@ -230,9 +241,8 @@ pub fn quota_toast_text(
     }
 }
 
-use super::{controller::UiController, i18n::Texts};
+use super::{controller::UiController, i18n::Texts, session::EventHistory};
 use gtk4::{self as gtk, prelude::*};
-use routelane::usage::events::EventCategory;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -259,6 +269,7 @@ pub fn event_row(text: &EventText, index: usize, texts: Texts) -> gtk::ListBoxRo
         .build();
     let time = gtk::Label::builder().label(&text.time).xalign(0.0).build();
     time.add_css_class("dim-label");
+    time.add_css_class("caption");
     body.append(&title);
     body.append(&time);
     if let Some(detail) = text.detail.as_ref() {
@@ -278,7 +289,24 @@ pub fn event_row(text: &EventText, index: usize, texts: Texts) -> gtk::ListBoxRo
         expander.set_widget_name(&format!("event-detail-{index}"));
         body.append(&expander);
     }
-    row.set_child(Some(&body));
+    body.set_hexpand(true);
+    // The kind of event is readable while scrolling; the title says the rest.
+    let icon = gtk::Image::from_icon_name(match text.category {
+        _ if text.problem => "dialog-warning-symbolic",
+        EventCategory::Transitions => "network-wired-symbolic",
+        EventCategory::Rules => "view-list-symbolic",
+        EventCategory::Quota => "network-transmit-receive-symbolic",
+        _ => "document-open-recent-symbolic",
+    });
+    icon.add_css_class(if text.problem { "warning" } else { "dim-label" });
+    icon.set_accessible_role(gtk::AccessibleRole::Presentation);
+    icon.set_margin_start(12);
+    icon.set_valign(gtk::Align::Start);
+    icon.set_margin_top(10);
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    line.append(&icon);
+    line.append(&body);
+    row.set_child(Some(&line));
     row
 }
 
@@ -297,7 +325,7 @@ impl EventsPage {
         texts: Texts,
         controller: Rc<UiController>,
     ) -> Self {
-        let root = gtk::Box::builder()
+        let body = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(12)
             .margin_top(12)
@@ -305,13 +333,16 @@ impl EventsPage {
             .margin_start(12)
             .margin_end(12)
             .build();
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.set_widget_name("events-page");
+        root.append(&crate::ui::style::content_clamp(&body));
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         let title = gtk::Label::builder()
             .label(texts.usage.events_title)
+            .xalign(0.0)
             .hexpand(true)
             .build();
-        title.add_css_class("title-2");
+        title.add_css_class("heading");
         let clear = gtk::Button::with_label(texts.usage.events_clear);
         clear.set_widget_name("events-clear");
         let weak = parent.downgrade();
@@ -335,8 +366,9 @@ impl EventsPage {
         });
         header.append(&title);
         header.append(&clear);
-        root.append(&header);
-        let filters = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        body.append(&header);
+        let filters = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        filters.add_css_class("linked");
         let all = gtk::ToggleButton::with_label(texts.usage.events_all);
         all.set_active(true);
         let category = Rc::new(Cell::new(EventCategory::All));
@@ -381,18 +413,18 @@ impl EventsPage {
             .vscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
             .build();
-        root.append(&filter_scroll);
+        body.append(&filter_scroll);
         let list = gtk::ListBox::new();
         list.set_widget_name("events-list");
         list.set_selection_mode(gtk::SelectionMode::None);
         list.add_css_class("boxed-list");
-        root.append(&list);
+        body.append(&list);
         let empty = libadwaita::StatusPage::builder()
             .icon_name("document-open-recent-symbolic")
-            .title(texts.ux.no_events_title)
+            .title(texts.usage.events_loading)
             .build();
         empty.set_widget_name("events-empty-status");
-        root.append(&empty);
+        body.append(&empty);
         list.set_visible(false);
         let footer = gtk::Label::builder()
             .label(texts.usage.events_retention)
@@ -400,7 +432,8 @@ impl EventsPage {
             .wrap(true)
             .build();
         footer.add_css_class("dim-label");
-        root.append(&footer);
+        footer.add_css_class("caption");
+        body.append(&footer);
         Self {
             root,
             all,
@@ -419,7 +452,18 @@ impl EventsPage {
         }
     }
 
-    pub fn update(&self, profile: &routelane::domain::Profile, events: &[UsageEvent]) {
+    pub fn update(&self, profile: &routelane::domain::Profile, history: &EventHistory) {
+        let u = self.texts.usage;
+        let (events, title): (&[UsageEvent], _) = match history {
+            EventHistory::Loading => (&[], u.events_loading),
+            EventHistory::Failed => (&[], u.events_failed),
+            EventHistory::ClearFailed => (&[], u.events_clear_failed),
+            EventHistory::Ready(events) if self.category() != EventCategory::All => {
+                (events, u.events_no_matches)
+            }
+            EventHistory::Ready(events) => (events, self.texts.ux.no_events_title),
+        };
+        self.empty.set_title(title);
         let names = EventNames::from_profile(profile);
         let now = now_unix_ms();
         let rows: Vec<_> = events
@@ -474,7 +518,7 @@ mod tests {
             EventKind::ApplyFailed {
                 code: "DAEMON_RECONCILIATION_FAILED".into(),
                 message: "failure".into(),
-                rolled_back: true,
+                rolled_back: Some(true),
             },
             EventKind::QuotaWarning {
                 lane_id: "vinn".into(),
@@ -546,8 +590,10 @@ mod tests {
         let cases = [
             (EventKind::Blocked { families: vec!["IPv4".into(), "IPv6".into()] },
              "Kullanılabilir onaylı bağlantı yok; yönetilen trafik engellendi — IPv4 ve IPv6", "No approved connection is available; managed traffic is blocked — IPv4 and IPv6", None),
-            (EventKind::ApplyFailed { code: "APPLY_FAILED".into(), message: "denied".into(), rolled_back: false },
+            (EventKind::ApplyFailed { code: "APPLY_FAILED".into(), message: "denied".into(), rolled_back: Some(false) },
              "Yönlendirme uygulanamadı, önceki ayar geri yüklenemedi", "Routing could not be applied, previous settings could not be restored", Some("APPLY_FAILED · denied · rollback: failed")),
+            (EventKind::ApplyFailed { code: "APPLY_FAILED".into(), message: "denied".into(), rolled_back: None },
+             "Yönlendirme uygulanamadı", "Routing could not be applied", Some("APPLY_FAILED · denied · rollback: unconfirmed")),
             (EventKind::ProfileApplied { profile: "Work".into() }, "Profil uygulandı: Work", "Profile applied: Work", None),
             (EventKind::ProfileDeactivated, "Yönlendirme kapatıldı", "Routing deactivated", None),
             (EventKind::RuntimeAttention { phase: "degraded".into(), message: Some("check lane".into()) },

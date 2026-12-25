@@ -42,6 +42,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let service = Arc::new(service);
     let server = UnixSocketServer::bind_at(socket_path()?, service.clone()).await?;
+    let watcher = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            loop {
+                // NSS supplies no TTL. Space checks from completion to avoid a backlog.
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                service.check_domain_answers().await;
+            }
+        })
+    };
     let sampler = usage.as_ref().map(|usage| {
         let usage = usage.clone();
         let service = service.clone();
@@ -75,6 +85,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ = terminate.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
     };
+    watcher.abort();
+    let _ = watcher.await;
     // Wait for the sampler to stop before the final write so it cannot dirty the
     // store again between flush and process exit.
     if let Some(sampler) = sampler {

@@ -21,7 +21,10 @@ pub enum EventKind {
     ApplyFailed {
         code: String,
         message: String,
-        rolled_back: bool,
+        // Older records guessed success from an error code. Do not interpret
+        // their `rolled_back` flag as evidence of a completed restore.
+        #[serde(default, rename = "rollback_confirmed")]
+        rolled_back: Option<bool>,
     },
     RuleApplied {
         rule_id: RuleId,

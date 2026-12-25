@@ -116,11 +116,7 @@ impl UsageStore {
     ) -> UsageTotals {
         let boot_id = self.boot_id.clone();
         let lane = self.lane_mut(lane);
-        let baseline_changed = lane.boot_id != boot_id
-            || lane
-                .last_sample
-                .as_ref()
-                .is_none_or(|last| last.ifindex != sample.ifindex);
+        let changed = lane.boot_id != boot_id || lane.last_sample.as_ref() != Some(&sample);
         let delta = if lane.boot_id != boot_id {
             UsageTotals {
                 rx: sample.rx_bytes,
@@ -129,7 +125,6 @@ impl UsageStore {
         } else {
             counter_delta(lane.last_sample.as_ref(), &sample)
         };
-        let changed = baseline_changed || delta != UsageTotals::default();
         if changed {
             let daily = lane.daily.entry(today).or_default();
             *daily = daily.add(delta);

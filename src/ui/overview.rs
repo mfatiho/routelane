@@ -1,11 +1,12 @@
 use crate::ui::shell::Section;
 use crate::ui::{
+    desktop_catalog::{application_display_name, DesktopCatalog},
     i18n::Texts,
     session::{OperationKind, OperationStage, SaveState, UiSession},
 };
 use gtk4 as gtk;
 use libadwaita::{self as adw, prelude::*};
-use routelane::domain::{HealthState, Profile};
+use routelane::domain::{HealthState, Profile, Rule, RuleAction, RuleSource};
 use routelane::health::{DiagnosticCode, DiagnosticSubject};
 use routelane::{
     backend::{FamilyExit, RuntimePhase},
@@ -83,6 +84,7 @@ pub fn status_copy(session: &UiSession, texts: Texts) -> (&'static str, &'static
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttentionAction {
     None,
+    Warning,
     Reapply,
     Connections,
 }
@@ -113,6 +115,8 @@ fn attention_items(profile: &Profile, session: &UiSession, texts: Texts) -> Atte
                 texts.ux.config_failed
             } else if error.code == "DAEMON_NEEDS_AUTHORIZATION" {
                 texts.authorization_denied
+            } else if error.code == "DAEMON_PREVIEW_STALE" {
+                texts.ux.preview_stale
             } else {
                 texts.ux.request_failed
             }
@@ -122,8 +126,12 @@ fn attention_items(profile: &Profile, session: &UiSession, texts: Texts) -> Atte
         result.technical.push(error.to_string());
     }
     if let Some(status) = status {
+        let active = status.applied_profile_id.as_ref() == Some(&profile.id);
+        let saved_changes = active && session.needs_reapply(profile);
         for diagnostic in &status.health.diagnostics {
             let summary = match diagnostic.code {
+                DiagnosticCode::DnsAnswersChanged => texts.ux.dns_changed,
+                DiagnosticCode::DnsLookupFailed => texts.ux.dns_lookup_failed,
                 DiagnosticCode::LaneInterfaceMissing => texts.ux.missing_interface,
                 DiagnosticCode::LaneGatewayUnreachable => texts.ux.gateway_issue,
                 DiagnosticCode::NftablesFeatureMissing => texts.ux.nft_issue,
@@ -141,7 +149,15 @@ fn attention_items(profile: &Profile, session: &UiSession, texts: Texts) -> Atte
             };
             result.items.push(AttentionItem {
                 text: format!("{subject}: {summary}"),
-                action: AttentionAction::None,
+                action: match diagnostic.code {
+                    DiagnosticCode::DnsAnswersChanged if active && !saved_changes => {
+                        AttentionAction::Reapply
+                    }
+                    DiagnosticCode::DnsAnswersChanged | DiagnosticCode::DnsLookupFailed => {
+                        AttentionAction::Warning
+                    }
+                    _ => AttentionAction::None,
+                },
             });
             result.technical.push(format!(
                 "{}\n{}\n{}",
@@ -160,45 +176,40 @@ fn attention_items(profile: &Profile, session: &UiSession, texts: Texts) -> Atte
                 action: AttentionAction::None,
             });
         }
-        if status.applied_profile_id.as_ref() == Some(&profile.id) && session.needs_reapply(profile)
-        {
+        if saved_changes {
             result.items.push(AttentionItem {
                 text: texts.ux.saved_unapplied.to_owned(),
                 action: AttentionAction::Reapply,
             });
         }
     }
-    if let Some(report) = session.usage() {
-        for lane in &profile.lanes {
-            let quota = report
-                .lanes
-                .iter()
-                .find(|u| u.lane_id == lane.id)
-                .and_then(|u| u.quota.as_ref())
-                .filter(|q| q.settings.enabled);
-            if let Some(quota) = quota.filter(|q| {
-                u128::from(q.used_bytes) * 100
-                    >= u128::from(q.settings.limit_bytes) * u128::from(q.settings.warn_percent)
-            }) {
-                let percent = (u128::from(quota.used_bytes) * 100
-                    / u128::from(quota.settings.limit_bytes.max(1)))
-                .min(u128::from(u64::MAX)) as u64;
-                result.items.push(AttentionItem {
-                    text: texts
-                        .ux
-                        .quota_attention
-                        .replace("{lane}", &lane.name)
-                        .replace("{percent}", &percent.to_string())
-                        .replace(
-                            "{suffix}",
-                            routelane::usage::notify::turkish_percent_suffix(match percent % 100 {
-                                0 if percent > 0 => 100,
-                                remainder => remainder as u8,
-                            }),
-                        ),
-                    action: AttentionAction::Connections,
-                });
-            }
+    for lane in &profile.lanes {
+        let quota = session
+            .lane_usage(lane)
+            .and_then(|u| u.quota.as_ref())
+            .filter(|q| q.settings.enabled);
+        if let Some(quota) = quota.filter(|q| {
+            u128::from(q.used_bytes) * 100
+                >= u128::from(q.settings.limit_bytes) * u128::from(q.settings.warn_percent)
+        }) {
+            let percent = (u128::from(quota.used_bytes) * 100
+                / u128::from(quota.settings.limit_bytes.max(1)))
+            .min(u128::from(u64::MAX)) as u64;
+            result.items.push(AttentionItem {
+                text: texts
+                    .ux
+                    .quota_attention
+                    .replace("{lane}", &lane.name)
+                    .replace("{percent}", &percent.to_string())
+                    .replace(
+                        "{suffix}",
+                        routelane::usage::notify::turkish_percent_suffix(match percent % 100 {
+                            0 if percent > 0 => 100,
+                            remainder => remainder as u8,
+                        }),
+                    ),
+                action: AttentionAction::Connections,
+            });
         }
     }
     result
@@ -386,6 +397,8 @@ pub(crate) struct ConnectionRow {
     pub name: String,
     pub title: String,
     pub subtitle: String,
+    /// Enabled applications and rules saved for this connection.
+    pub assigned: Option<String>,
     pub tone: Tone,
     /// Fraction of an enabled quota used this period, at most 1.
     pub quota: Option<f64>,
@@ -399,23 +412,29 @@ pub(crate) fn connection_rows(
     profile: &Profile,
     session: &UiSession,
     texts: Texts,
+    catalog: &DesktopCatalog,
 ) -> Vec<ConnectionRow> {
     let status = session
         .snapshot_known()
         .then(|| session.confirmed_status())
         .flatten();
     let effective = crate::ui::primary::primary_overview(profile, status).effective;
+    // With routing off there is nothing to verify, so nothing is missing.
+    let off = status.is_some_and(|status| status.applied_profile_id.is_none());
     profile
         .lanes
         .iter()
         .map(|lane| {
             let health = status.and_then(|s| s.health.lanes.get(&lane.id).copied());
-            let mut parts = vec![
-                lane.interface.as_str().to_owned(),
-                health
-                    .map_or(texts.ux.unknown, |h| health_label(h, texts))
-                    .to_owned(),
-            ];
+            let mut parts = vec![lane.interface.as_str().to_owned()];
+            match health {
+                // The routing row above already says that internet access is
+                // not tested; one connection needs only its own result.
+                Some(HealthState::Healthy) => parts.push(texts.dashboard.lane_verified.to_owned()),
+                Some(health) if !off => parts.push(health_label(health, texts).to_owned()),
+                None if !off => parts.push(texts.ux.unknown.to_owned()),
+                _ => {}
+            }
             if profile.routing.primary == PrimarySelection::Lane(lane.id.clone()) {
                 parts.push(texts.dashboard.role_primary.to_owned());
             }
@@ -430,8 +449,7 @@ pub(crate) fn connection_rows(
                 parts.push(texts.dashboard.role_in_use.to_owned());
             }
             let enabled_quota = session
-                .usage()
-                .and_then(|report| report.lanes.iter().find(|u| u.lane_id == lane.id))
+                .lane_usage(lane)
                 .and_then(|usage| usage.quota.as_ref())
                 .filter(|quota| quota.settings.enabled);
             let quota = enabled_quota.map(|quota| {
@@ -449,12 +467,57 @@ pub(crate) fn connection_rows(
                 name: format!("overview-lane-{}", lane.id.as_str()),
                 title: lane.name.clone(),
                 subtitle: parts.join(" · "),
-                tone: health.map_or(Tone::Unknown, health_tone),
+                assigned: assigned_names(profile, &lane.id, texts, catalog),
+                tone: if off {
+                    Tone::Inactive
+                } else {
+                    health.map_or(Tone::Unknown, health_tone)
+                },
                 quota,
                 quota_status: enabled_quota.cloned(),
             }
         })
         .collect()
+}
+
+/// "Assigned: Firefox, example.com +2" for the enabled rules of one lane, in
+/// the order they are saved.
+fn assigned_names(
+    profile: &Profile,
+    lane: &LaneId,
+    texts: Texts,
+    catalog: &DesktopCatalog,
+) -> Option<String> {
+    const SHOWN: usize = 3;
+    let mut rules = profile
+        .rules
+        .iter()
+        .filter(|rule| rule.enabled && rule.action == RuleAction::Route(lane.clone()))
+        .collect::<Vec<_>>();
+    // Applications first: they decide before destination routes.
+    rules.sort_by(|a, b| {
+        let target = |rule: &Rule| !matches!(rule.source, RuleSource::Application(_));
+        target(a).cmp(&target(b)).then_with(|| a.execution_cmp(b))
+    });
+    let names = rules
+        .iter()
+        .take(SHOWN)
+        .map(|rule| match &rule.source {
+            RuleSource::Application(selector) => application_display_name(selector, catalog),
+            RuleSource::Any => crate::ui::rule_editor::target_text(&rule.target),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = match rules.len().saturating_sub(SHOWN) {
+        0 => String::new(),
+        more => format!(" +{more}"),
+    };
+    (!rules.is_empty()).then(|| {
+        texts
+            .ux
+            .assigned
+            .replace("{names}", &format!("{names}{more}"))
+    })
 }
 
 type SelectSection = Rc<RefCell<Rc<dyn Fn(Section)>>>;
@@ -477,6 +540,7 @@ pub struct Overview {
     expander: gtk::Expander,
     on_select: SelectSection,
     rendered: RefCell<String>,
+    catalog: RefCell<DesktopCatalog>,
     texts: Texts,
 }
 
@@ -534,12 +598,7 @@ impl Overview {
         content.set_margin_start(12);
         content.set_margin_end(12);
         // Readable line length on wide windows, full width on narrow ones.
-        let clamp = adw::Clamp::builder()
-            .maximum_size(760)
-            .tightening_threshold(560)
-            .child(&content)
-            .build();
-        root.append(&clamp);
+        root.append(&crate::ui::style::content_clamp(&content));
         let group = |title: &str, name: &str| {
             let group = adw::PreferencesGroup::builder().title(title).build();
             group.set_widget_name(name);
@@ -548,13 +607,7 @@ impl Overview {
         };
         let on_select: SelectSection = Rc::new(RefCell::new(Rc::new(|_| {})));
 
-        // 1. Routing: verified state first, family exits, applied scope;
-        //    saved preferences and evidence notes behind "details".
-        let traffic_group = group(texts.dashboard.routing_group, "overview-traffic");
-        let routing = list();
-        traffic_group.add(&routing);
-
-        // 2. Needs attention: only when something needs the user.
+        // 1. Needs attention: first, but only when something needs the user.
         let attention = group(texts.ux.attention, "overview-attention");
         attention.set_visible(false);
         let notices = list();
@@ -597,6 +650,12 @@ impl Overview {
         expander.set_widget_name("overview-technical");
         attention.add(&expander);
 
+        // 2. Routing: verified state first, family exits, applied scope;
+        //    saved preferences and evidence notes behind "details".
+        let traffic_group = group(texts.dashboard.routing_group, "overview-traffic");
+        let routing = list();
+        traffic_group.add(&routing);
+
         // 3. Connections: one row each; details live on the Connections tab.
         let connections_group = group(texts.ux.connections, "overview-connections");
         let connections = list();
@@ -608,6 +667,9 @@ impl Overview {
         refresh.set_widget_name("overview-refresh");
         let help = gtk::Button::with_label(texts.ux.help);
         help.set_widget_name("overview-help");
+        // Secondary to everything above; F5 refreshes too.
+        refresh.add_css_class("flat");
+        help.add_css_class("flat");
         footer.append(&refresh);
         footer.append(&help);
         content.append(&footer);
@@ -639,8 +701,13 @@ impl Overview {
             expander,
             on_select,
             rendered: RefCell::new(String::new()),
+            catalog: RefCell::new(DesktopCatalog::default()),
             texts,
         }
+    }
+    /// Gives applications their display names on the next update.
+    pub fn set_catalog(&self, catalog: DesktopCatalog) {
+        *self.catalog.borrow_mut() = catalog;
     }
     pub fn set_on_select(&self, on_select: Rc<dyn Fn(Section)>) {
         *self.on_select.borrow_mut() = on_select;
@@ -658,7 +725,7 @@ impl Overview {
             .map(|row| (row.title, row.subtitle, row.name))
             .collect();
         let tone = routing_tone(session);
-        let lanes = connection_rows(profile, session, texts);
+        let lanes = connection_rows(profile, session, texts, &self.catalog.borrow());
         let items: Vec<(String, AttentionAction)> = attention
             .items
             .iter()
@@ -703,16 +770,23 @@ impl Overview {
         let mut reapply = false;
         for (text, action) in items {
             match action {
-                AttentionAction::Reapply => reapply = true,
+                AttentionAction::Reapply => {
+                    self.reapply_row.set_title(&glib::markup_escape_text(text));
+                    reapply = true;
+                }
                 AttentionAction::Connections => {
                     let row = row(text, "", "overview-notice");
                     row.add_prefix(&tone_icon(Tone::Warning));
                     navigate(&row, &self.on_select, Section::Connections);
                     self.quotas.append(&row);
                 }
-                AttentionAction::None => {
+                AttentionAction::None | AttentionAction::Warning => {
                     let row = row(text, "", "overview-notice");
-                    row.add_prefix(&tone_icon(Tone::Error));
+                    row.add_prefix(&tone_icon(if *action == AttentionAction::Warning {
+                        Tone::Warning
+                    } else {
+                        Tone::Error
+                    }));
                     self.notices.append(&row);
                 }
             }
@@ -761,8 +835,17 @@ impl Overview {
         clear(&self.connections);
         self.connections_group.set_visible(!empty);
         for lane in lanes {
-            let item = row(&lane.title, &lane.subtitle, &lane.name);
-            item.add_prefix(&tone_icon(lane.tone));
+            let subtitle = match &lane.assigned {
+                Some(assigned) => format!("{}\n{assigned}", lane.subtitle),
+                None => lane.subtitle.clone(),
+            };
+            let item = row(&lane.title, &subtitle, &lane.name);
+            let icon = tone_icon(lane.tone);
+            if lane.tone == Tone::Inactive {
+                // The routing row shows that everything is off.
+                icon.set_icon_name(Some("network-wired-symbolic"));
+            }
+            item.add_prefix(&icon);
             if let Some(quota) = &lane.quota_status {
                 let bar = crate::ui::usage_widgets::QuotaBar::new(quota, self.texts.language).area;
                 bar.set_hexpand(false);
@@ -914,6 +997,71 @@ pub(crate) mod tests {
         session
     }
     #[test]
+    fn dns_reapply_only_for_changed_answers_on_the_selected_active_profile() {
+        let profile = profile();
+        let mut session = applied_session(&profile);
+        for code in [
+            DiagnosticCode::DnsAnswersChanged,
+            DiagnosticCode::DnsLookupFailed,
+        ] {
+            let mut status = session.confirmed_status().unwrap().clone();
+            status.event_sequence += 1;
+            status.health = HealthReport::failure(
+                HealthState::Degraded,
+                code,
+                DiagnosticSubject::Policy,
+                "DNS",
+                "lookup",
+                None,
+            );
+            session.handle_daemon(DaemonToUi::Snapshot {
+                epoch: 1,
+                status,
+                profiles: vec![profile.clone()],
+            });
+            for texts in [Language::Tr.texts(), Language::En.texts()] {
+                let attention = attention_items(&profile, &session, texts);
+                assert_eq!(attention.items.len(), 1);
+                let item = &attention.items[0];
+                assert_eq!(
+                    item.action == AttentionAction::Reapply,
+                    code == DiagnosticCode::DnsAnswersChanged
+                );
+                assert!(item.text.contains("DNS"));
+                assert_ne!(item.text, texts.ux.saved_unapplied);
+                let mut other = profile.clone();
+                other.id = "other".into();
+                assert!(!attention_items(&other, &session, texts)
+                    .items
+                    .iter()
+                    .any(|item| item.action == AttentionAction::Reapply));
+            }
+        }
+    }
+
+    #[test]
+    fn stale_preview_prompts_review_instead_of_generic_failure() {
+        let profile = profile();
+        let mut session = applied_session(&profile);
+        let mut status = session.confirmed_status().unwrap().clone();
+        status.event_sequence += 1;
+        status.last_error = Some(routelane::ipc::IpcError::new(
+            "DAEMON_PREVIEW_STALE",
+            "stale",
+        ));
+        session.handle_daemon(DaemonToUi::Snapshot {
+            epoch: 1,
+            status,
+            profiles: vec![profile.clone()],
+        });
+        for texts in [Language::Tr.texts(), Language::En.texts()] {
+            let attention = attention_items(&profile, &session, texts);
+            assert_ne!(attention.items[0].text, texts.ux.request_failed);
+            assert_ne!(attention.items[0].action, AttentionAction::Reapply);
+        }
+    }
+
+    #[test]
     fn healthy_applied_profile_has_no_attention_but_saved_changes_need_reapply() {
         let mut profile = profile();
         let session = applied_session(&profile);
@@ -1049,7 +1197,7 @@ pub(crate) mod tests {
                 DaemonResult::Usage(UsageReport {
                     lanes: vec![LaneUsage {
                         lane_id: "vinn".into(),
-                        interface: "usb0".into(),
+                        interface: "vinn".into(),
                         available: true,
                         today: UsageTotals::default(),
                         daily: vec![],
@@ -1074,12 +1222,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn quota_rows_and_attention_require_current_interface_and_verified_report() {
+        let mut profile = profile();
+        let mut session = applied_session(&profile);
+        let texts = Language::En.texts();
+        let no_quota = |profile: &Profile, session: &UiSession| {
+            assert!(
+                connection_rows(profile, session, texts, &Default::default())[1]
+                    .quota_status
+                    .is_none()
+            );
+            assert!(!attention_items(profile, session, texts)
+                .items
+                .iter()
+                .any(|item| item.action == AttentionAction::Connections));
+        };
+        with_vinn_quota(&mut session, 80, true);
+        profile.lanes[1].interface = "new0".into();
+        no_quota(&profile, &session);
+        profile.lanes[1].interface = "vinn".into();
+        let poll = sent(
+            session
+                .begin_request(DaemonRequest::GetUsage { fast_lane: None }, None)
+                .unwrap(),
+        );
+        session.handle_daemon(DaemonToUi::DaemonUnavailable {
+            epoch: 1,
+            request_id: Some(poll),
+            error: routelane::ipc::IpcError::new("IPC_TIMEOUT", "timeout"),
+        });
+        no_quota(&profile, &session);
+        with_vinn_quota(&mut session, 80, true);
+        assert_eq!(
+            connection_rows(&profile, &session, texts, &Default::default())[1].quota,
+            Some(0.8)
+        );
+        session.handle_daemon(DaemonToUi::DaemonUnavailable {
+            epoch: 1,
+            request_id: None,
+            error: routelane::ipc::IpcError::new("IPC_TIMEOUT", "timeout"),
+        });
+        no_quota(&profile, &session);
+    }
+
+    #[test]
     fn connection_rows_show_verified_health_roles_and_enabled_quota() {
         let profile = profile();
         let mut session = applied_session(&profile);
         for language in [Language::Tr, Language::En] {
             let texts = language.texts();
-            let rows = connection_rows(&profile, &session, texts);
+            let rows = connection_rows(&profile, &session, texts, &Default::default());
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].name, "overview-lane-ethernet");
             assert_eq!(rows[0].title, "Ethernet");
@@ -1088,21 +1280,23 @@ pub(crate) mod tests {
                 rows[0].subtitle,
                 format!(
                     "ethernet · {} · {} · {}",
-                    texts.status_healthy, texts.dashboard.role_primary, texts.dashboard.role_in_use
+                    texts.dashboard.lane_verified,
+                    texts.dashboard.role_primary,
+                    texts.dashboard.role_in_use
                 )
             );
             assert_eq!(
                 rows[1].subtitle,
                 format!(
                     "vinn · {} · {}",
-                    texts.status_healthy, texts.dashboard.role_backup
+                    texts.dashboard.lane_verified, texts.dashboard.role_backup
                 )
             );
             assert_eq!(rows[1].quota, None, "no usage report yet");
         }
         with_vinn_quota(&mut session, 80, true);
         let texts = Language::Tr.texts();
-        let rows = connection_rows(&profile, &session, texts);
+        let rows = connection_rows(&profile, &session, texts, &Default::default());
         assert_eq!(rows[1].quota, Some(0.8));
         assert_eq!(
             rows[1].quota_status.as_ref().map(|quota| quota.used_bytes),
@@ -1114,7 +1308,85 @@ pub(crate) mod tests {
             rows[1].subtitle
         );
         with_vinn_quota(&mut session, 80, false);
-        assert_eq!(connection_rows(&profile, &session, texts)[1].quota, None);
+        assert_eq!(
+            connection_rows(&profile, &session, texts, &Default::default())[1].quota,
+            None
+        );
+    }
+
+    #[test]
+    fn connections_are_not_reported_as_unverified_while_routing_is_off() {
+        let profile = profile();
+        let mut session = UiSession::new(profile.clone(), true);
+        session.handle_daemon(DaemonToUi::ConnectionEstablished { epoch: 1 });
+        session.handle_daemon(DaemonToUi::Snapshot {
+            epoch: 1,
+            status: DaemonStatus {
+                generation: 0,
+                event_sequence: 0,
+                health: HealthReport::inactive(),
+                desired_profile_id: None,
+                applied_profile_id: None,
+                last_error: None,
+                primary: RuntimeStatus::default(),
+            },
+            profiles: vec![profile.clone()],
+        });
+        let texts = Language::Tr.texts();
+        let rows = connection_rows(&profile, &session, texts, &Default::default());
+        assert_eq!(rows[0].tone, Tone::Inactive);
+        assert_eq!(rows[0].subtitle, "ethernet · Ana bağlantı");
+        assert_eq!(rows[1].subtitle, "vinn · Yedek");
+    }
+
+    #[test]
+    fn connections_name_their_enabled_applications_and_rules() {
+        use routelane::domain::{ApplicationSelector, RuleTarget};
+        let mut profile = profile();
+        let rule = |id: &str, priority, enabled| Rule {
+            id: id.into(),
+            enabled,
+            priority,
+            source: RuleSource::Any,
+            target: RuleTarget::Domain(format!("{id}.example")),
+            action: RuleAction::Route("vinn".into()),
+        };
+        profile.rules = vec![
+            rule("b", 20, true),
+            rule("a", 10, true),
+            rule("off", 5, false),
+            Rule {
+                action: RuleAction::Block,
+                ..rule("blocked", 1, true)
+            },
+            Rule {
+                source: RuleSource::Application(ApplicationSelector {
+                    desktop_id: None,
+                    executable_path: "/usr/bin/browser".into(),
+                    include_children: true,
+                    launch: None,
+                }),
+                target: RuleTarget::Any,
+                ..rule("app", 30, true)
+            },
+        ];
+        let session = UiSession::new(profile.clone(), true);
+        let texts = Language::Tr.texts();
+        let assigned = |profile: &Profile| {
+            connection_rows(profile, &session, texts, &Default::default())
+                .into_iter()
+                .map(|row| row.assigned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            assigned(&profile),
+            [None, Some("Atanan: browser, a.example, b.example".into())]
+        );
+        profile.rules.push(rule("c", 40, true));
+        assert_eq!(
+            assigned(&profile)[1].as_deref(),
+            Some("Atanan: browser, a.example, b.example +1")
+        );
     }
 
     #[test]
@@ -1122,7 +1394,7 @@ pub(crate) mod tests {
         let profile = profile();
         let session = UiSession::new(profile.clone(), true);
         let texts = Language::En.texts();
-        let rows = connection_rows(&profile, &session, texts);
+        let rows = connection_rows(&profile, &session, texts, &Default::default());
         assert_eq!(rows[0].tone, Tone::Unknown);
         assert_eq!(
             rows[0].subtitle,
@@ -1169,7 +1441,7 @@ pub(crate) mod tests {
                     DaemonResult::Usage(UsageReport {
                         lanes: vec![LaneUsage {
                             lane_id: "vinn".into(),
-                            interface: "usb0".into(),
+                            interface: "vinn".into(),
                             available: true,
                             today: UsageTotals::default(),
                             daily: vec![],

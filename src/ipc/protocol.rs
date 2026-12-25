@@ -13,7 +13,8 @@ use crate::usage::{
 /// 2: runtime authority (helper-owned primary/backup decisions).
 /// 3: selective routing; status reports the helper's applied routing mode.
 /// 4: local usage, quotas and event history (runtime protocol remains 3).
-pub const IPC_PROTOCOL_VERSION: u32 = 4;
+/// 5: activation must reference an approved preview; DNS and rollback evidence.
+pub const IPC_PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonEnvelope {
@@ -54,7 +55,12 @@ pub enum DaemonRequest {
     /// Returns the daemon's partial desired/applied profile snapshot. Clients
     /// merge these profiles by ID; absence never authorizes local deletion.
     ListProfiles,
+    /// Legacy unbound requests are decoded only to return a useful error.
     ApplyProfile(Profile),
+    ApplyPreviewed {
+        profile: Profile,
+        preview: Box<RoutingPreview>,
+    },
     /// Read-only: the local-network impact of a draft profile. Saves,
     /// arms and edits nothing.
     PreviewProfile(Profile),

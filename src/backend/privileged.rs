@@ -37,7 +37,7 @@ use super::{
     SnapshotInput, TableMode, MARK_BASE, MARK_MAX, RULE_PRIORITY_BASE, RULE_PRIORITY_MAX,
     TABLE_BASE, TABLE_MAX, TERMINAL_ROUTE_METRIC,
 };
-use super::{compile_profile_with_primary, PrimarySelector, TopologySnapshot};
+use super::{PrimarySelector, TopologySnapshot};
 
 pub const MAX_PLAN_JSON_BYTES: usize = 1024 * 1024;
 /// Bounded runtime record: one activation plus grant identities.
@@ -799,6 +799,9 @@ pub struct CommandPrivilegedBackend<E, S = InMemoryAppliedStateStore> {
     legacy: Option<LegacyJournalV1>,
     legacy_v2: Option<LegacyJournalV2>,
     initialized: bool,
+    /// The committed state was adopted from the journal by a read and has not
+    /// been compared with the kernel yet.
+    adopted_unproven: bool,
     environment: Box<dyn RuntimeEnvironment>,
     runtime: Option<ArmedRuntime>,
     runtime_restore: Option<RuntimeRestoreReceipt>,
@@ -811,6 +814,7 @@ pub struct CommandPrivilegedBackend<E, S = InMemoryAppliedStateStore> {
 
 /// The armed runtime: the journaled record plus process-local selector state
 /// (a restart resumes from the record and restarts any failback wait).
+#[derive(Clone)]
 struct ArmedRuntime {
     record: RuntimeRecord,
     selector: Option<PrimarySelector>,
@@ -905,6 +909,7 @@ impl<E, S> CommandPrivilegedBackend<E, S> {
             legacy: None,
             legacy_v2: None,
             initialized: false,
+            adopted_unproven: false,
             environment: Box::new(UnconfiguredEnvironment),
             runtime: None,
             runtime_restore: None,
@@ -1060,6 +1065,9 @@ where
             vec![]
         };
         Ok(InspectResponse {
+            applied_profile_hash: self.runtime.as_ref().map(|runtime| {
+                policy_hash(&runtime.record.profile, &super::ResolutionSnapshot::empty())
+            }),
             generation: self.current.as_ref().map(|state| state.generation),
             plan_hash: self.current.as_ref().map(|state| state.plan_hash),
             applied_plan: self.current.as_ref().map(|state| state.plan().clone()),
@@ -1105,14 +1113,15 @@ where
         })
     }
 
-    fn activate_runtime(
+    fn activate_runtime_prepared(
         &mut self,
         activation: &RuntimeActivation,
         uid: u32,
         topology: &TopologySnapshot,
         now: Duration,
+        prepare: impl FnOnce(&[RuleId]) -> Result<(), PrivilegedError>,
     ) -> Result<RuntimeApplyResponse, PrivilegedError> {
-        self.activate_runtime_inner(activation, uid, topology, now)
+        self.activate_runtime_inner(activation, uid, topology, now, prepare)
     }
 
     fn refresh_runtime(
@@ -1127,13 +1136,16 @@ where
         self.restore_runtime_inner(token, uid)
     }
 
+    /// Reads only: an interrupted journal is reported, never replayed here.
     fn runtime_status(&mut self) -> Result<RuntimeStatus, PrivilegedError> {
-        self.prepare_runtime_operation()?;
-        Ok(self.runtime_status_snapshot())
+        self.ensure_inspection_ready()?;
+        self.load_runtime()?;
+        self.observed_runtime_status()
     }
 
     fn degrade_runtime(&mut self, reason: String) -> Result<RuntimeStatus, PrivilegedError> {
-        self.prepare_runtime_operation()?;
+        self.ensure_inspection_ready()?;
+        self.load_runtime()?;
         if let Some(runtime) = self.runtime.as_mut() {
             if runtime.phase != RuntimePhase::NeedsReauthorization {
                 runtime.phase = RuntimePhase::Degraded;
@@ -1165,16 +1177,12 @@ where
         if self.legacy.is_some() {
             return self.cleanup_legacy();
         }
-        // Revoke runtime authority before any resource changes, so a queued
-        // refresh can never resurrect what this cleanup removes.
-        self.runtime = None;
-        self.runtime_restore = None;
-        self.runtime_loaded = true;
         let Some(current) = self.current.clone() else {
             if restore_receipt.is_none() {
                 self.store.clear()?;
                 self.restore_receipt = None;
             }
+            self.revoke_runtime();
             return Ok(CleanupResponse {
                 cleaned: false,
                 diagnostics: vec!["no persisted RouteLane ownership to clean".to_owned()],
@@ -1194,6 +1202,10 @@ where
             interface_settings: self.interface_settings.clone(),
             ..StoredAppliedState::default()
         })?;
+        // Revoke runtime authority before any resource changes, so a queued
+        // refresh can never resurrect what this cleanup removes. Not earlier:
+        // a cleanup refused above removes nothing, and failover must go on.
+        self.revoke_runtime();
         let mut runner = CommandKernelRunner::new(&mut self.executor, Some(current));
         runner
             .snapshot()
@@ -1215,6 +1227,12 @@ where
             cleaned: true,
             diagnostics,
         })
+    }
+
+    fn revoke_runtime(&mut self) {
+        self.runtime = None;
+        self.runtime_restore = None;
+        self.runtime_loaded = true;
     }
 
     /// A pending transaction whose rollback cannot finish (for example the
@@ -1272,9 +1290,7 @@ where
             ))
         })?;
         // Revoke runtime authority before any resource changes.
-        self.runtime = None;
-        self.runtime_restore = None;
-        self.runtime_loaded = true;
+        self.revoke_runtime();
         let lost = expectations.lost_unicast.clone();
         let mut runner =
             CommandKernelRunner::new(&mut self.executor, active).with_lost_unicast(&lost);
@@ -1638,6 +1654,7 @@ where
         self.interface_settings = record.interface_settings;
         self.restore_receipt = record.restore_receipt;
         self.legacy = None;
+        self.adopted_unproven |= !self.initialized && self.current.is_some();
         self.initialized = true;
         Ok(())
     }
@@ -1831,6 +1848,7 @@ where
         }
 
         self.current = Some(applied);
+        self.adopted_unproven = false;
         self.current_nft_fingerprint = Some(applied_nft_fingerprint);
         self.interface_settings = committed_extras.settings;
         self.runtime_restore = committed_extras.runtime_restore;
@@ -1993,6 +2011,7 @@ where
             )?;
             self.runtime_loaded = false;
             self.current = active;
+            self.adopted_unproven = false;
             self.current_nft_fingerprint = record.active_nft_fingerprint;
             self.interface_settings = record.interface_settings;
             self.restore_receipt = None;
@@ -2015,6 +2034,7 @@ where
                 ));
             }
             self.current = Some(active);
+            self.adopted_unproven = false;
             self.current_nft_fingerprint = Some(expected_nft_fingerprint.to_owned());
             self.interface_settings = record.interface_settings;
             self.restore_receipt = record.restore_receipt;
@@ -2145,6 +2165,17 @@ where
         }
     }
 
+    /// The snapshot, except that an interrupted transaction without a runtime
+    /// is Degraded: Inactive would tell the monitor nothing is left to recover.
+    fn observed_runtime_status(&mut self) -> Result<RuntimeStatus, PrivilegedError> {
+        let mut status = self.runtime_status_snapshot();
+        if status.phase == RuntimePhase::Inactive && self.journal_interrupted()? {
+            status.phase = RuntimePhase::Degraded;
+            status.last_error = Some("an interrupted RouteLane transaction awaits recovery".into());
+        }
+        Ok(status)
+    }
+
     /// Recovers or adopts the journal for a runtime operation. Returns true
     /// when the committed state was adopted without kernel verification (a
     /// restarted helper), so the caller must prove it before relying on it.
@@ -2168,7 +2199,6 @@ where
     }
 
     fn prepare_runtime_operation(&mut self) -> Result<bool, PrivilegedError> {
-        let unverified = !self.initialized;
         let interrupted = self.journal_interrupted()?;
         if interrupted {
             self.ensure_reconciled()?;
@@ -2179,7 +2209,7 @@ where
         }
         self.ensure_inspection_ready()?;
         self.load_runtime()?;
-        Ok(unverified && self.current.is_some())
+        Ok(self.adopted_unproven && self.current.is_some())
     }
 
     fn activate_runtime_inner(
@@ -2188,6 +2218,7 @@ where
         uid: u32,
         topology: &TopologySnapshot,
         now: Duration,
+        prepare: impl FnOnce(&[RuleId]) -> Result<(), PrivilegedError>,
     ) -> Result<RuntimeApplyResponse, PrivilegedError> {
         if activation.protocol_version != RUNTIME_PROTOCOL_VERSION {
             return Err(PrivilegedError::new(format!(
@@ -2236,16 +2267,31 @@ where
                 })
                 .collect(),
         };
+        super::planner::check_application_blocks(profile, &activation.resolutions)
+            .map_err(|error| PrivilegedError::new(format!("invalid profile: {error:?}")))?;
         let filtered = restrict_to_grant(topology, &grant);
         let mut selector = PrimarySelector::new(profile, &filtered);
         let decision = selector.update(&profile.routing, &filtered, now);
+        let current = self.current.as_ref().map(AppliedKernelState::plan);
+        let mut previous_record = self.runtime.as_ref().map(|runtime| runtime.record.clone());
+        let next_slot = previous_record.as_ref().map_or(0, |r| r.next_lane_slot);
         let plan = compile_runtime_plan(
             profile,
             &filtered,
+            &topology.kernel_networks(),
             &activation.resolutions,
             &decision,
             generation + 1,
+            current.map(|plan| (plan, next_slot)),
         )?;
+        // Rollback restores the old policy exactly, but marks used by the
+        // superseded policy may still exist in conntrack after the restore.
+        let next_lane_slot = next_slot
+            .max(current.map_or(0, slot_bound))
+            .max(slot_bound(&plan));
+        if let Some(previous) = &mut previous_record {
+            previous.next_lane_slot = next_lane_slot;
+        }
         let lost_unicast = self.revalidate_current_ownership_for(&plan)?;
         let token = self.environment.new_token()?;
         let restore = RuntimeRestoreReceipt {
@@ -2254,14 +2300,28 @@ where
             issued_for_generation: plan.generation,
             issued_for_plan_hash: plan.content_hash(),
             previous_plan: self.current.as_ref().map(|state| state.plan().clone()),
-            previous_record: self.runtime.as_ref().map(|runtime| runtime.record.clone()),
+            previous_record,
         };
         let record = RuntimeRecord {
             grant,
             profile: profile.clone(),
             resolutions: activation.resolutions.clone(),
             decision,
+            next_lane_slot,
         };
+        // Application cgroups are a mutation too. The request, generation,
+        // compiled plan and prior ownership must all pass before creating any.
+        // Prepare every enabled application rule, not only the compiled ones:
+        // a refresh brings a rule back with its lane but creates no cgroup.
+        let applications = profile
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.enabled && matches!(rule.source, crate::domain::RuleSource::Application(_))
+            })
+            .map(|rule| rule.id.clone())
+            .collect::<Vec<_>>();
+        prepare(&applications)?;
         self.transition_with(
             &plan,
             None,
@@ -2291,10 +2351,13 @@ where
     ) -> Result<RuntimeStatus, PrivilegedError> {
         let held = self.recovery_held_back.filter(|(at, _)| now < *at);
         if let Some((retry_at, _)) = held.filter(|_| self.journal_interrupted().unwrap_or(true)) {
+            let retry_in = (retry_at - now).as_millis().max(1) as u64;
             if let Some(runtime) = self.runtime.as_mut() {
-                runtime.failback_in_ms = Some((retry_at - now).as_millis().max(1) as u64);
+                runtime.failback_in_ms = Some(retry_in);
             }
-            return Ok(self.runtime_status_snapshot());
+            let mut status = self.observed_runtime_status()?;
+            status.failback_in_ms = Some(retry_in);
+            return Ok(status);
         }
         let unverified = match self.prepare_runtime_operation() {
             Ok(unverified) => unverified,
@@ -2312,7 +2375,9 @@ where
                 return Ok(self.runtime_status_snapshot());
             }
         };
-        let Some(mut runtime) = self.runtime.take() else {
+        // A copy: the transition journals the committed record, so a failed or
+        // interrupted switch must still find it on the backend.
+        let Some(mut runtime) = self.runtime.clone() else {
             return Ok(self.runtime_status_snapshot());
         };
         let outcome = self.refresh_armed(&mut runtime, topology, now, unverified);
@@ -2321,6 +2386,9 @@ where
             // replayed again until the wait has passed.
             let wait = self.hold_back_recovery(now).as_millis() as u64;
             runtime.failback_in_ms = Some(runtime.failback_in_ms.map_or(wait, |ms| ms.min(wait)));
+        }
+        if outcome.is_ok() && runtime.phase == RuntimePhase::Armed {
+            self.adopted_unproven = false;
         }
         if let Err(error) = outcome {
             runtime.phase = if runtime.phase == RuntimePhase::NeedsReauthorization {
@@ -2365,9 +2433,11 @@ where
         let candidate = compile_runtime_plan(
             &runtime.record.profile,
             &filtered,
+            &topology.kernel_networks(),
             &runtime.record.resolutions,
             &decision,
             current.generation + 1,
+            Some((current.plan(), runtime.record.next_lane_slot)),
         )?;
         let lost_unicast = match self.revalidate_current_ownership_for(&candidate) {
             Ok(lost) => lost,
@@ -2490,15 +2560,41 @@ where
     }
 }
 
+fn slot_bound(plan: &KernelPlan) -> u32 {
+    plan.lanes
+        .iter()
+        .map(|lane| lane.mark - MARK_BASE + 1)
+        .max()
+        .unwrap_or(0)
+}
+
+/// `topology` holds only granted interfaces, so no other one can become an
+/// exit. `kernel_networks` comes from all of them: `UsePrimary` must leave a
+/// connected bridge or LAN on the OS route even though it is no lane.
 fn compile_runtime_plan(
     profile: &crate::domain::Profile,
     topology: &TopologySnapshot,
+    kernel_networks: &[ipnet::IpNet],
     resolutions: &super::ResolutionSnapshot,
     decision: &super::PrimaryDecision,
     generation: u64,
+    live: Option<(&KernelPlan, u32)>,
 ) -> Result<KernelPlan, PrivilegedError> {
-    let plan = compile_profile_with_primary(profile, topology, resolutions, decision, generation)
-        .map_err(|error| PrivilegedError::new(format!("compile runtime plan: {error:?}")))?;
+    let live = live.map(|(plan, next)| (plan, next.max(slot_bound(plan))));
+    let mut plan = super::planner::compile_profile_inner(
+        profile,
+        topology,
+        resolutions,
+        decision,
+        generation,
+        live,
+    )
+    .map_err(|error| PrivilegedError::new(format!("compile runtime plan: {error:?}")))?;
+    if plan.unmatched_traffic == crate::domain::UnmatchedTraffic::UsePrimary {
+        plan.local_networks.extend_from_slice(kernel_networks);
+        plan.local_networks.sort();
+        plan.local_networks.dedup();
+    }
     validate_privileged_plan(&plan)
         .map_err(|error| PrivilegedError::new(format!("runtime plan is invalid: {error}")))?;
     let encoded = serde_json::to_vec(&plan)
@@ -5293,6 +5389,9 @@ impl ApplyResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InspectResponse {
+    /// Identifies the helper's profile independently of changing DNS answers.
+    #[serde(default)]
+    pub applied_profile_hash: Option<PlanHash>,
     pub generation: Option<u64>,
     pub plan_hash: Option<PlanHash>,
     pub applied_plan: Option<KernelPlan>,
@@ -5310,8 +5409,14 @@ pub struct InspectResponse {
 }
 
 impl InspectResponse {
+    /// No plan and no runtime authority: never activated, or cleaned up.
+    pub fn holds_nothing(&self) -> bool {
+        self.applied_plan.is_none() && self.runtime.grant.is_none()
+    }
+
     pub fn empty() -> Self {
         Self {
+            applied_profile_hash: None,
             generation: None,
             plan_hash: None,
             applied_plan: None,
@@ -5371,11 +5476,28 @@ pub trait PrivilegedBackend: Send {
     /// Arms runtime authority for an already-authorized caller `uid`.
     fn activate_runtime(
         &mut self,
+        activation: &RuntimeActivation,
+        uid: u32,
+        topology: &TopologySnapshot,
+        now: Duration,
+    ) -> Result<RuntimeApplyResponse, PrivilegedError>
+    where
+        Self: Sized,
+    {
+        self.activate_runtime_prepared(activation, uid, topology, now, |_| Ok(()))
+    }
+
+    fn activate_runtime_prepared(
+        &mut self,
         _activation: &RuntimeActivation,
         _uid: u32,
         _topology: &TopologySnapshot,
         _now: Duration,
-    ) -> Result<RuntimeApplyResponse, PrivilegedError> {
+        _prepare: impl FnOnce(&[RuleId]) -> Result<(), PrivilegedError>,
+    ) -> Result<RuntimeApplyResponse, PrivilegedError>
+    where
+        Self: Sized,
+    {
         Err(PrivilegedError::new("runtime authority is not supported"))
     }
 
@@ -5511,29 +5633,53 @@ where
     }
 
     /// Interactive authorization arms runtime authority for `uid`, the
-    /// already resolved bus caller of this request. `prepare` runs after
-    /// authorization and before any kernel change (application cgroups).
+    /// already resolved bus caller. Observe under the backend lock, after
+    /// authorization, so queueing behind another operation cannot age the
+    /// evidence used to check the preview and compile the plan.
     pub async fn activate_runtime(
         &self,
         sender: Option<&str>,
         activation_json: &str,
         uid: u32,
-        topology: TopologySnapshot,
-        now: Duration,
-        prepare: impl FnOnce(&RuntimeActivation) -> Result<(), ServiceError>,
+        preview_json: Option<&str>,
+        observe: impl FnOnce() -> Result<(TopologySnapshot, Duration), String> + Send + 'static,
+        prepare: impl FnOnce(&[RuleId]) -> Result<(), ServiceError> + Send + 'static,
     ) -> Result<RuntimeApplyResponse, ServiceError> {
         self.authorize(sender).await?;
-        if activation_json.len() > super::MAX_ACTIVATION_JSON_BYTES {
+        let size = activation_json.len().max(preview_json.map_or(0, str::len));
+        if size > super::MAX_ACTIVATION_JSON_BYTES {
             return Err(ServiceError::PlanTooLarge {
-                actual: activation_json.len(),
+                actual: size,
                 maximum: super::MAX_ACTIVATION_JSON_BYTES,
             });
         }
         let activation: RuntimeActivation = serde_json::from_str(activation_json)
             .map_err(|error| ServiceError::InvalidPlanJson(error.to_string()))?;
-        prepare(&activation)?;
-        self.run_backend(move |backend| backend.activate_runtime(&activation, uid, &topology, now))
-            .await
+        let preview = preview_json
+            .map(serde_json::from_str::<super::RoutingPreview>)
+            .transpose()
+            .map_err(|error| ServiceError::InvalidPlanJson(error.to_string()))?;
+        self.run_backend(move |backend| {
+            let (topology, now) = observe().map_err(PrivilegedError::new)?;
+            if let Some(expected) = preview {
+                if !topology.is_observed()
+                    || expected
+                        != super::routing_preview(
+                            &activation.profile,
+                            &activation.resolutions,
+                            &topology.connected_networks(),
+                        )
+                {
+                    return Err(PrivilegedError::new(
+                        "routing preview changed after authorization",
+                    ));
+                }
+            }
+            backend.activate_runtime_prepared(&activation, uid, &topology, now, |rules| {
+                prepare(rules).map_err(|error| PrivilegedError::new(error.to_string()))
+            })
+        })
+        .await
     }
 
     /// Kernel-event refresh. Deliberately unauthorized and not exposed on the
@@ -10489,6 +10635,534 @@ mod tests {
         crate::backend::FamilyExit::Lane(LaneId::from(id))
     }
 
+    #[test]
+    fn runtime_rollback_does_not_free_a_superseded_lane_mark() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        let topo = fixture.observe(&up());
+        let mut single = activation(0);
+        single.profile.lanes.pop();
+        single.profile.routing.backups.clear();
+        backend
+            .activate_runtime(&single, 1000, &topo, Duration::ZERO)
+            .unwrap();
+        let added = backend
+            .activate_runtime(&activation(1), 1000, &topo, Duration::ZERO)
+            .unwrap();
+        backend
+            .restore_runtime(&added.rollback_receipt, 1000)
+            .unwrap();
+        let mut replacement = activation(3);
+        replacement.profile.lanes[1].id = "replacement".into();
+        replacement.profile.routing.backups = vec!["replacement".into()];
+        let replaced = fixture
+            .backend()
+            .activate_runtime(&replacement, 1000, &topo, Duration::ZERO)
+            .unwrap();
+        assert!(!replaced.plan.lanes.iter().any(|l| l.mark == MARK_BASE + 1));
+    }
+
+    #[test]
+    fn exhausted_runtime_lane_slots_refuse_edits_before_mutation() {
+        let fixture = RuntimeFixture::new();
+        let topo = fixture.observe(&up());
+        fixture
+            .backend()
+            .activate_runtime(&activation(0), 1000, &topo, Duration::ZERO)
+            .unwrap();
+        // Model a runtime after all of its slots have been used.
+        fixture
+            .store
+            .state
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .runtime
+            .as_mut()
+            .unwrap()
+            .next_lane_slot = 100;
+        let before = fixture.mutations();
+        let mut edit = activation(1);
+        edit.profile.lanes[1].id = "replacement".into();
+        edit.profile.routing.backups = vec!["replacement".into()];
+        let error = fixture
+            .backend()
+            .activate_runtime(&edit, 1000, &topo, Duration::ZERO)
+            .unwrap_err();
+        assert!(error.to_string().contains("LaneSlotsExhausted"));
+        assert_eq!(fixture.mutations(), before);
+    }
+
+    #[test]
+    fn runtime_lane_edits_keep_surviving_slots_and_do_not_recycle_retired_marks() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        let topo = fixture.observe(&up());
+        let initial = backend
+            .activate_runtime(&activation(0), 1000, &topo, Duration::ZERO)
+            .unwrap();
+        let mut edit = activation(1);
+        let mut extra = edit.profile.lanes[0].clone();
+        extra.id = "alpha".into();
+        extra.name = "Alpha".into();
+        extra.interface = "third0".into();
+        edit.profile.lanes.push(extra);
+        let added = backend
+            .activate_runtime(&edit, 1000, &topo, Duration::ZERO)
+            .unwrap();
+        for lane in &initial.plan.lanes {
+            assert!(
+                added.plan.lanes.contains(lane),
+                "surviving lane moved: {lane:?}"
+            );
+        }
+
+        let mut backend = fixture.backend();
+        let status = backend.refresh_runtime(&topo, Duration::ZERO).unwrap();
+        assert_eq!(status.generation, 2, "refresh must preserve live slots");
+        edit.expected_generation = 2;
+        edit.profile.lanes.remove(1);
+        edit.profile.routing.backups.clear();
+        let removed = backend
+            .activate_runtime(&edit, 1000, &topo, Duration::ZERO)
+            .unwrap();
+        assert!(removed
+            .plan
+            .lanes
+            .iter()
+            .all(|l| added.plan.lanes.contains(l)));
+        assert!(!removed.plan.lanes.iter().any(|l| l.mark == MARK_BASE + 1));
+
+        let mut backend = fixture.backend();
+        edit.expected_generation = 3;
+        let mut replacement = activation(0).profile.lanes.remove(1);
+        replacement.id = "replacement".into();
+        edit.profile.lanes.push(replacement);
+        let replaced = backend
+            .activate_runtime(&edit, 1000, &topo, Duration::ZERO)
+            .unwrap();
+        assert!(!replaced.plan.lanes.iter().any(|l| l.mark == MARK_BASE + 1));
+    }
+
+    #[tokio::test]
+    async fn new_local_impact_after_authorization_rejects_activation_before_preparation() {
+        use crate::domain::{Rule, RuleAction, RuleSource, RuleTarget};
+        let fixture = RuntimeFixture::new();
+        let events = Arc::new(Mutex::new(vec![]));
+        let service = PrivilegedService::new(
+            FakeAuthorizer {
+                result: Ok(()),
+                events: events.clone(),
+            },
+            fixture.backend(),
+        );
+        let mut request = activation(0);
+        request.profile.rules.push(Rule {
+            id: RuleId::from("lab-route"),
+            enabled: true,
+            priority: 10,
+            source: RuleSource::Any,
+            target: RuleTarget::Cidr("10.65.201.0/24".parse().unwrap()),
+            action: RuleAction::Route(LaneId::from("ethernet")),
+        });
+        let preview = crate::backend::routing_preview(
+            &request.profile,
+            &request.resolutions,
+            &up().connected_networks(),
+        );
+        assert!(preview.warnings.is_empty());
+        let observed = events.clone();
+        let prepared = events.clone();
+        let topology = fixture.observe(&up_with_lab_bridge());
+        let result = service
+            .activate_runtime(
+                Some(":1.7"),
+                &serde_json::to_string(&request).unwrap(),
+                1000,
+                Some(&serde_json::to_string(&preview).unwrap()),
+                move || {
+                    observed.lock().unwrap().push("observe");
+                    Ok((topology, Duration::ZERO))
+                },
+                move |_| {
+                    prepared.lock().unwrap().push("prepare");
+                    Ok(())
+                },
+            )
+            .await;
+        assert_eq!(*events.lock().unwrap(), ["authorize", "observe"]);
+        assert!(result.unwrap_err().to_string().contains("preview"));
+        assert_eq!(fixture.mutations(), 0);
+    }
+
+    #[tokio::test]
+    async fn cgroup_preparation_sees_only_compiled_application_rules() {
+        use crate::domain::{ApplicationSelector, Rule, RuleAction, RuleSource, RuleTarget};
+        let fixture = RuntimeFixture::new();
+        let service = PrivilegedService::new(
+            FakeAuthorizer {
+                result: Ok(()),
+                events: Default::default(),
+            },
+            fixture.backend(),
+        );
+        let topology = fixture.observe(&up());
+        let mut request = activation(0);
+        for (name, enabled) in [("browser", true), ("editor", false)] {
+            request.profile.rules.push(Rule {
+                id: name.into(),
+                enabled,
+                priority: 10,
+                source: RuleSource::Application(ApplicationSelector {
+                    desktop_id: None,
+                    executable_path: format!("/usr/bin/{name}").into(),
+                    include_children: true,
+                    launch: None,
+                }),
+                target: RuleTarget::Any,
+                action: RuleAction::Route("vinn".into()),
+            });
+        }
+        service
+            .activate_runtime(
+                Some(":1.7"),
+                &serde_json::to_string(&request).unwrap(),
+                1000,
+                None,
+                move || Ok((topology, Duration::ZERO)),
+                |ids| {
+                    assert_eq!(ids, [crate::domain::RuleId::from("browser")]);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_runtime_requests_do_not_prepare_application_cgroups() {
+        for mut invalid in [activation(1), activation(0)] {
+            if invalid.expected_generation == 0 {
+                invalid.protocol_version = 0;
+            }
+            let fixture = RuntimeFixture::new();
+            let events = Arc::new(Mutex::new(vec![]));
+            let service = PrivilegedService::new(
+                FakeAuthorizer {
+                    result: Ok(()),
+                    events: events.clone(),
+                },
+                fixture.backend(),
+            );
+            let prepared = events.clone();
+            let topology = fixture.observe(&up());
+            let result = service
+                .activate_runtime(
+                    Some(":1.7"),
+                    &serde_json::to_string(&invalid).unwrap(),
+                    1000,
+                    None,
+                    move || Ok((topology, Duration::ZERO)),
+                    move |_| {
+                        prepared.lock().unwrap().push("prepare");
+                        Ok(())
+                    },
+                )
+                .await;
+            assert!(result.is_err());
+            assert_eq!(*events.lock().unwrap(), ["authorize"]);
+            assert_eq!(fixture.mutations(), 0);
+        }
+    }
+
+    #[test]
+    fn failed_failover_keeps_runtime_authority_across_a_helper_restart() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        let armed = backend
+            .activate_runtime(
+                &activation(0),
+                1000,
+                &fixture.observe(&up()),
+                Duration::ZERO,
+            )
+            .unwrap();
+        fixture.drop_unicast(20_000);
+        fixture.kernel.lock().unwrap().fail_activation_containing = Some("state_g2_".into());
+        let failed = backend
+            .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(failed.phase, super::RuntimePhase::Degraded);
+        fixture.kernel.lock().unwrap().fail_activation_containing = None;
+
+        let restarted = fixture
+            .backend()
+            .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(restarted.phase, super::RuntimePhase::Armed);
+        assert_eq!(restarted.grant, armed.status.grant);
+        assert_eq!(effective(&restarted), lane_exit("vinn"));
+    }
+
+    #[test]
+    fn status_reads_never_replay_an_interrupted_journal() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        backend
+            .activate_runtime(
+                &activation(0),
+                1000,
+                &fixture.observe(&up()),
+                Duration::ZERO,
+            )
+            .unwrap();
+        fixture.drop_unicast(20_000);
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.fail_activation = true;
+            kernel.fail_rollback = true;
+        }
+        backend
+            .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(1))
+            .unwrap();
+        let before = fixture.mutations();
+        for mut reader in [backend, fixture.backend()] {
+            let status = reader.runtime_status().unwrap();
+            assert_ne!(status.phase, super::RuntimePhase::Inactive);
+            reader.degrade_runtime("monitor closed".into()).unwrap();
+        }
+        assert_eq!(fixture.mutations(), before);
+    }
+
+    #[test]
+    fn interrupted_first_activation_is_not_reported_inactive() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.fail_activation = true;
+            kernel.fail_rollback = true;
+        }
+        backend
+            .activate_runtime(
+                &activation(0),
+                1000,
+                &fixture.observe(&up()),
+                Duration::ZERO,
+            )
+            .unwrap_err();
+        assert!(backend.journal_interrupted().unwrap());
+        // The monitor skips Inactive; it must still reach the bounded recovery.
+        let status = backend.runtime_status().unwrap();
+        assert_eq!(status.phase, super::RuntimePhase::Degraded);
+        assert!(status.last_error.is_some());
+        {
+            let mut kernel = fixture.kernel.lock().unwrap();
+            kernel.fail_activation = false;
+            kernel.fail_rollback = false;
+        }
+        backend
+            .refresh_runtime(&fixture.observe(&up()), Duration::from_secs(1))
+            .unwrap();
+        assert!(!backend.journal_interrupted().unwrap());
+        assert_eq!(
+            backend.runtime_status().unwrap().phase,
+            super::RuntimePhase::Inactive
+        );
+    }
+
+    #[test]
+    fn reads_before_the_first_refresh_do_not_skip_the_restart_proof() {
+        for read in ["none", "status", "inspect", "degrade"] {
+            let fixture = RuntimeFixture::new();
+            fixture
+                .backend()
+                .activate_runtime(
+                    &activation(0),
+                    1000,
+                    &fixture.observe(&up()),
+                    Duration::ZERO,
+                )
+                .unwrap();
+            fixture.kernel.lock().unwrap().extra_nft_rule = true;
+            let mut restarted = fixture.backend();
+            match read {
+                "status" => drop(restarted.runtime_status().unwrap()),
+                "inspect" => drop(restarted.inspect().unwrap()),
+                "degrade" => drop(restarted.degrade_runtime("closed".into()).unwrap()),
+                _ => {}
+            }
+            let status = restarted
+                .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(1))
+                .unwrap();
+            assert_eq!(
+                status.phase,
+                super::RuntimePhase::NeedsReauthorization,
+                "after {read}"
+            );
+        }
+    }
+
+    #[test]
+    fn use_primary_keeps_unapproved_connected_networks_local() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        // A half-internet link route is a VPN's steering, not a local network:
+        // exempting it would let managed traffic escape the primary.
+        let topology = up_with_bridge_routes(&[
+            serde_json::json!({"dst":"128.0.0.0/1","dev":"mpqemubr0","scope":"link","protocol":"static"}),
+        ]);
+        backend
+            .activate_runtime(
+                &activation(0),
+                1000,
+                &fixture.observe(&topology),
+                Duration::ZERO,
+            )
+            .unwrap();
+        let lab: Vec<ipnet::IpNet> = ["10.65.201.0/24", "fd00:65::/64"]
+            .map(|network| network.parse().unwrap())
+            .to_vec();
+        let networks = |backend: &mut CommandPrivilegedBackend<_, _>| {
+            backend
+                .inspect()
+                .unwrap()
+                .applied_plan
+                .unwrap()
+                .local_networks
+        };
+        assert_eq!(networks(&mut backend), lab);
+        // The next recompilation must not forget it either.
+        backend
+            .refresh_runtime(&fixture.observe(&topology), Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(networks(&mut backend), lab);
+    }
+
+    fn application_rule(id: &str, lane: &str, priority: u32) -> crate::domain::Rule {
+        use crate::domain::{ApplicationSelector, Rule, RuleAction, RuleSource, RuleTarget};
+        Rule {
+            id: RuleId::from(id),
+            enabled: true,
+            priority,
+            source: RuleSource::Application(ApplicationSelector {
+                desktop_id: None,
+                executable_path: format!("/usr/bin/{id}").into(),
+                include_children: true,
+                launch: None,
+            }),
+            target: RuleTarget::Any,
+            action: RuleAction::Route(LaneId::from(lane)),
+        }
+    }
+
+    #[test]
+    fn application_cgroups_are_prepared_even_while_their_lane_is_down() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        let mut request = activation(0);
+        for lane in &mut request.profile.lanes {
+            lane.failure_policy = LaneFailurePolicy::Inactive;
+        }
+        let mut disabled = application_rule("disabled", "vinn", 20);
+        disabled.enabled = false;
+        request.profile.rules = vec![application_rule("browser", "vinn", 10), disabled];
+        let mut prepared = vec![];
+        backend
+            .activate_runtime_prepared(
+                &request,
+                1000,
+                &fixture.observe(&runtime_topology(Some(2), None, 2)),
+                Duration::ZERO,
+                |applications| {
+                    prepared = applications.to_vec();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(prepared, vec![RuleId::from("browser")]);
+    }
+
+    fn conflicting_rules() -> Vec<crate::domain::Rule> {
+        use crate::domain::{Rule, RuleAction, RuleSource, RuleTarget};
+        let network = |id: &str, priority, target: &str, action| Rule {
+            id: RuleId::from(id),
+            enabled: true,
+            priority,
+            source: RuleSource::Any,
+            target: RuleTarget::Cidr(target.parse().unwrap()),
+            action,
+        };
+        vec![
+            network(
+                "host",
+                10,
+                "203.0.113.7/32",
+                RuleAction::Route(LaneId::from("vinn")),
+            ),
+            network("deny", 20, "203.0.113.0/24", RuleAction::Block),
+            application_rule("browser", "ethernet", 30),
+        ]
+    }
+
+    #[test]
+    fn rule_conflict_is_refused_at_activation_even_while_its_lane_is_down() {
+        for policy in [LaneFailurePolicy::Block, LaneFailurePolicy::Inactive] {
+            let fixture = RuntimeFixture::new();
+            let mut request = activation(0);
+            for lane in &mut request.profile.lanes {
+                lane.failure_policy = policy.clone();
+            }
+            request.profile.rules = conflicting_rules();
+            let error = fixture
+                .backend()
+                .activate_runtime(
+                    &request,
+                    1000,
+                    &fixture.observe(&runtime_topology(Some(2), None, 2)),
+                    Duration::ZERO,
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("ApplicationBlockConflict"));
+            assert_eq!(fixture.mutations(), 0);
+        }
+    }
+
+    #[test]
+    fn already_armed_rule_conflict_never_stops_failover() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        backend
+            .activate_runtime(
+                &activation(0),
+                1000,
+                &fixture.observe(&up()),
+                Duration::ZERO,
+            )
+            .unwrap();
+        // A policy an earlier build armed before this conflict was refused.
+        backend.runtime.as_mut().unwrap().record.profile.rules = conflicting_rules();
+        fixture.drop_unicast(20_000);
+        let status = backend
+            .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(status.last_error, None);
+        assert_eq!(status.phase, super::RuntimePhase::Armed);
+        assert_eq!(effective(&status), lane_exit("vinn"));
+        let order = backend
+            .inspect()
+            .unwrap()
+            .applied_plan
+            .unwrap()
+            .rules
+            .iter()
+            .filter(|rule| rule.family == crate::backend::IpFamily::V4)
+            .map(|rule| rule.id.as_str().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(order, ["browser", "host", "deny"]);
+    }
+
     #[tokio::test]
     async fn expired_polkit_cache_does_not_block_authorized_failover() {
         let fixture = RuntimeFixture::new();
@@ -10500,13 +11174,20 @@ mod tests {
             },
             fixture.backend(),
         );
+        let topology = fixture.observe(&up());
+        let approved = activation(0);
+        let preview = crate::backend::routing_preview(
+            &approved.profile,
+            &approved.resolutions,
+            &topology.connected_networks(),
+        );
         let activated = service
             .activate_runtime(
                 Some(":1.7"),
-                &serde_json::to_string(&activation(0)).unwrap(),
+                &serde_json::to_string(&approved).unwrap(),
                 1000,
-                fixture.observe(&up()),
-                Duration::from_secs(0),
+                Some(&serde_json::to_string(&preview).unwrap()),
+                move || Ok((topology, Duration::ZERO)),
                 |_| Ok(()),
             )
             .await
@@ -10609,6 +11290,10 @@ mod tests {
 
     /// `up()` plus a directly connected lab bridge (no default route).
     fn up_with_lab_bridge() -> crate::backend::TopologySnapshot {
+        up_with_bridge_routes(&[])
+    }
+
+    fn up_with_bridge_routes(extra_v4: &[serde_json::Value]) -> crate::backend::TopologySnapshot {
         let links = serde_json::json!([
             {"ifindex": 2, "ifname": "eth0", "flags": ["UP", "LOWER_UP"], "operstate": "UP"},
             {"ifindex": 3, "ifname": "usb0", "flags": ["UP", "LOWER_UP"], "operstate": "UP"},
@@ -10624,14 +11309,17 @@ mod tests {
             address(3, "usb0", "192.168.0.2", "2001:db8:2::2"),
             address(5, "mpqemubr0", "10.65.201.1", "fd00:65::1"),
         ]);
-        let v4 = serde_json::json!([
+        let mut v4 = serde_json::json!([
             {"dst":"default","dev":"eth0","gateway":"10.0.0.1","metric":100},
             {"dst":"default","dev":"usb0","gateway":"192.168.0.1","metric":1},
             {"dst":"10.65.201.0/24","dev":"mpqemubr0","scope":"link","protocol":"kernel"},
         ]);
+        v4.as_array_mut().unwrap().extend_from_slice(extra_v4);
         let v6 = serde_json::json!([
             {"dst":"default","dev":"eth0","gateway":"2001:db8:1::1","metric":100},
             {"dst":"default","dev":"usb0","gateway":"2001:db8:2::1","metric":1},
+            // As iproute2 prints it: IPv6 routes carry no scope.
+            {"dst":"fd00:65::/64","dev":"mpqemubr0","protocol":"kernel","metric":256},
         ]);
         crate::backend::parse_topology(crate::backend::TopologyInput {
             links: links.to_string().as_bytes(),
@@ -10758,6 +11446,50 @@ mod tests {
             .unwrap();
         assert_eq!(status.phase, super::RuntimePhase::Inactive);
         assert_eq!(fixture.mutations(), mutations);
+        assert!(fixture.store.state.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_refused_cleanup_keeps_automatic_failover_armed() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        let armed = backend
+            .activate_runtime(
+                &activation(0),
+                1000,
+                &fixture.observe(&up()),
+                Duration::ZERO,
+            )
+            .unwrap();
+        // Someone else changed the table: ownership cannot be proven.
+        fixture.kernel.lock().unwrap().extra_nft_rule = true;
+        let mutations = fixture.mutations();
+        backend.cleanup().unwrap_err();
+        assert_eq!(fixture.mutations(), mutations, "nothing was removed");
+        assert_eq!(backend.runtime_status().unwrap(), armed.status);
+
+        fixture.kernel.lock().unwrap().extra_nft_rule = false;
+        // The cleanup's journal cannot be written: also refused.
+        *fixture.store.fail_commit_generation.lock().unwrap() = Some(1);
+        backend.cleanup().unwrap_err();
+        assert_eq!(fixture.mutations(), mutations, "nothing was removed");
+        assert_eq!(backend.runtime_status().unwrap(), armed.status);
+
+        // The primary going down still switches.
+        fixture.drop_unicast(20_000);
+        let switched = backend
+            .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(switched.phase, super::RuntimePhase::Armed);
+        assert_eq!(switched.generation, armed.status.generation + 1);
+        assert_ne!(switched.decision, armed.status.decision);
+
+        // A cleanup that is allowed still revokes the authority.
+        backend.cleanup().unwrap();
+        let status = backend
+            .refresh_runtime(&fixture.observe(&up()), Duration::from_secs(9))
+            .unwrap();
+        assert_eq!(status.phase, super::RuntimePhase::Inactive);
         assert!(fixture.store.state.lock().unwrap().is_none());
     }
 
@@ -11410,9 +12142,9 @@ mod tests {
                 Some(":1.9"),
                 &serde_json::to_string(&activation(0)).unwrap(),
                 1000,
-                up(),
-                Duration::ZERO,
-                |_| Ok(()),
+                None,
+                || panic!("denied callers cannot trigger observation"),
+                |_| panic!("denied callers cannot prepare cgroups"),
             )
             .await
             .is_err());

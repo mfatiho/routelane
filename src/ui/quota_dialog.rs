@@ -18,10 +18,9 @@ pub fn open(
     let quota = usage.and_then(|usage| usage.quota.as_ref());
     let enabled = gtk::Switch::builder()
         .active(quota.is_some_and(|q| q.settings.enabled))
-        .halign(gtk::Align::Start)
         .build();
     enabled.set_widget_name("quota-enabled");
-    form.field(texts.usage.quota_enabled, &enabled);
+    form.switch(texts.usage.quota_enabled, &enabled);
     let spin = |name: &str, label: &str, min, max, step, value, digits| {
         let spin = gtk::SpinButton::with_range(min, max, step);
         spin.set_digits(digits);
@@ -85,21 +84,9 @@ pub fn open(
         .join("wireless")
         .is_dir()
     {
-        form.fields.append(
-            &gtk::Label::builder()
-                .label(texts.usage.wifi_note)
-                .wrap(true)
-                .xalign(0.0)
-                .build(),
-        );
+        form.note(texts.usage.wifi_note);
     }
-    form.fields.append(
-        &gtk::Label::builder()
-            .label(texts.usage.quota_note)
-            .wrap(true)
-            .xalign(0.0)
-            .build(),
-    );
+    form.note(texts.usage.quota_note);
     form.submit.set_widget_name("quota-save");
     let lane_id = lane.id.clone();
     let form_copy = form.clone();

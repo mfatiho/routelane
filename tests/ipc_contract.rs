@@ -299,6 +299,7 @@ impl PrivilegedHelperClient for FakeHelper {
             None => snapshot,
         };
         let response = InspectResponse {
+            applied_profile_hash: None,
             generation: plan.as_ref().map(|plan| plan.generation),
             plan_hash: plan.as_ref().map(KernelPlan::content_hash),
             applied_plan: plan.clone(),

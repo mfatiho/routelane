@@ -2,8 +2,7 @@ use std::rc::Rc;
 
 use gtk4::{self as gtk, prelude::*};
 use libadwaita::{self as adw, prelude::*};
-use routelane::domain::{ProfileId, Rule, RuleId};
-use routelane::ipc::DaemonRequest;
+use routelane::domain::{Rule, RuleId};
 
 use crate::ui::i18n::Texts;
 
@@ -52,42 +51,25 @@ pub fn create_compact_rule_row(
     CompactRuleRow { row, enabled, menu }
 }
 
-pub fn set_rule_enabled_request(
-    profile_id: ProfileId,
-    rule_id: RuleId,
-    enabled: bool,
-) -> DaemonRequest {
-    DaemonRequest::SetRuleEnabled {
-        profile_id,
-        rule_id,
-        enabled,
+/// Marks what happens to matching traffic; the row text says it in words.
+pub fn action_icon(action: &routelane::domain::RuleAction) -> gtk::Image {
+    use routelane::domain::RuleAction;
+    let icon = gtk::Image::from_icon_name(match action {
+        RuleAction::Route(_) => "network-wired-symbolic",
+        RuleAction::Direct => "network-workgroup-symbolic",
+        RuleAction::Block => "action-unavailable-symbolic",
+    });
+    if *action == RuleAction::Block {
+        icon.add_css_class("error");
+    } else {
+        icon.add_css_class("dim-label");
     }
+    icon.set_accessible_role(gtk::AccessibleRole::Presentation);
+    icon
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReorderDirection {
     Up,
     Down,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::set_rule_enabled_request;
-    use routelane::domain::{ProfileId, RuleId};
-    use routelane::ipc::DaemonRequest;
-
-    #[test]
-    fn disabling_a_block_rule_uses_mutation_without_deleting_the_rule() {
-        let profile_id = ProfileId::from("default");
-        let rule_id = RuleId::from("blocked-service");
-
-        assert_eq!(
-            set_rule_enabled_request(profile_id.clone(), rule_id.clone(), false),
-            DaemonRequest::SetRuleEnabled {
-                profile_id,
-                rule_id,
-                enabled: false,
-            }
-        );
-    }
 }

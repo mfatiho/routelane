@@ -94,7 +94,13 @@ async fn run(args: Vec<String>) -> Result<(String, i32), CliError> {
                 });
             }
             // Sent once; a timeout is reported, never replayed.
-            (DaemonRequest::ApplyProfile(profile), OutputFormat::Applied)
+            (
+                DaemonRequest::ApplyPreviewed {
+                    profile,
+                    preview: Box::new(preview),
+                },
+                OutputFormat::Applied,
+            )
         }
     };
     let result = send(request, deadline, "IPC_TIMEOUT: daemon request timed out").await?;

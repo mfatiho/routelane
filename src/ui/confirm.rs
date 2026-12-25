@@ -80,12 +80,12 @@ pub fn confirm_action(
         .title(heading)
         .transient_for(parent)
         .modal(true)
-        .default_width(360)
+        .default_width(440)
         .build();
 
     let content = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(16)
+        .spacing(18)
         .margin_top(24)
         .margin_bottom(24)
         .margin_start(24)
@@ -98,6 +98,7 @@ pub fn confirm_action(
         .build();
     heading_label.set_widget_name("confirm-heading");
     heading_label.add_css_class("heading");
+    heading_label.add_css_class("title-3");
     let body_label = gtk::Label::builder()
         .label(body)
         .wrap(true)

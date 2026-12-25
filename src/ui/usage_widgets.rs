@@ -79,6 +79,22 @@ pub fn format_bytes(bytes: u64, language: Language) -> String {
         )
     }
 }
+/// "1 – 9 Kasım 2026", "28 Ekim – 3 Kasım 2026"; the year once when shared.
+pub fn date_range(start: LocalDate, end: LocalDate, language: Language) -> String {
+    let month = |date: LocalDate| {
+        language.texts().usage.months[usize::from(date.month.saturating_sub(1)).min(11)]
+    };
+    let last = format!("{} {} {}", end.day, month(end), end.year);
+    if start == end {
+        last
+    } else if start.year != end.year {
+        format!("{} {} {} – {last}", start.day, month(start), start.year)
+    } else if start.month != end.month {
+        format!("{} {} – {last}", start.day, month(start))
+    } else {
+        format!("{} – {last}", start.day)
+    }
+}
 pub fn reset_date(date: LocalDate, language: Language) -> String {
     format!(
         "{} {}",
@@ -113,6 +129,16 @@ fn set_color(cr: &gtk::cairo::Context, color: gtk::gdk::RGBA, alpha: f64) {
     );
 }
 
+/// A bar with rounded ends, whatever its width.
+fn rounded_bar(cr: &gtk::cairo::Context, width: f64, height: f64) {
+    use std::f64::consts::PI;
+    let radius = (height / 2.0).min(width / 2.0);
+    cr.new_sub_path();
+    cr.arc(width - radius, radius, radius, -PI / 2.0, PI / 2.0);
+    cr.arc(radius, radius, radius, PI / 2.0, 3.0 * PI / 2.0);
+    cr.close_path();
+}
+
 fn chart_limit(lane: &LaneUsage, mode: ChartMode) -> Option<f64> {
     lane.quota
         .as_ref()
@@ -128,7 +154,7 @@ impl QuotaBar {
     pub fn new(quota: &QuotaStatus, language: Language) -> Self {
         let area = gtk::DrawingArea::new();
         area.set_content_width(120);
-        area.set_content_height(12);
+        area.set_content_height(8);
         area.set_hexpand(true);
         let fraction = quota.used_bytes as f64 / quota.settings.limit_bytes.max(1) as f64;
         let warn = f64::from(quota.settings.warn_percent) / 100.0;
@@ -141,7 +167,7 @@ impl QuotaBar {
         area.set_draw_func(move |widget, cr: &gtk::cairo::Context, width, height| {
             let foreground = widget.style_context().color();
             set_color(cr, foreground, 0.15);
-            cr.rectangle(0.0, 0.0, width as f64, height as f64);
+            rounded_bar(cr, width as f64, height as f64);
             let _ = cr.fill();
             if fraction >= 1.0 {
                 set_color(
@@ -156,12 +182,7 @@ impl QuotaBar {
                     1.0,
                 );
             }
-            cr.rectangle(
-                0.0,
-                0.0,
-                width as f64 * fraction.clamp(0.0, 1.0),
-                height as f64,
-            );
+            rounded_bar(cr, width as f64 * fraction.clamp(0.0, 1.0), height as f64);
             let _ = cr.fill();
             set_color(cr, foreground, 0.8);
             cr.set_line_width(2.0);
@@ -294,25 +315,32 @@ impl UsageChart {
                 let step = width / daily.len().max(1) as f64;
                 for (i, (date, value)) in daily.iter().enumerate() {
                     let total = value.rx.saturating_add(value.tx) as f64;
-                    if limit.is_some_and(|limit| total > limit) {
-                        set_color(
-                            cr,
-                            theme_color(widget, "warning_color", (0.9, 0.5, 0.12)),
-                            1.0,
-                        );
-                    } else {
-                        set_color(
-                            cr,
-                            theme_color(widget, "accent_bg_color", (0.2, 0.5, 0.85)),
-                            1.0,
-                        );
-                    }
+                    // Thin bars stay bars when there are only a few days.
+                    let bar = (step - 4.0).clamp(1.0, 36.0);
+                    let x = i as f64 * step + (step - bar) / 2.0;
                     let h = total / max * height;
-                    cr.rectangle(i as f64 * step, height - h, (step - 3.0).max(1.0), h);
+                    set_color(
+                        cr,
+                        theme_color(widget, "accent_bg_color", (0.2, 0.5, 0.85)),
+                        1.0,
+                    );
+                    cr.rectangle(x, height - h, bar, h);
                     let _ = cr.fill();
+                    // Only the part above the daily share stands out.
+                    if let Some(limit) = limit.filter(|limit| total > *limit) {
+                        set_color(
+                            cr,
+                            theme_color(widget, "warning_bg_color", (0.9, 0.6, 0.12)),
+                            1.0,
+                        );
+                        cr.rectangle(x, height - h, bar, h - limit / max * height);
+                        let _ = cr.fill();
+                    }
                     set_color(cr, foreground, 0.8);
-                    cr.move_to(i as f64 * step, height + 18.0);
-                    let _ = cr.show_text(&date.day.to_string());
+                    let day = date.day.to_string();
+                    let half = cr.text_extents(&day).map_or(0.0, |text| text.width() / 2.0);
+                    cr.move_to(x + bar / 2.0 - half, height + 18.0);
+                    let _ = cr.show_text(&day);
                 }
                 if let Some(limit) = limit {
                     set_color(
@@ -363,7 +391,10 @@ impl UsageChart {
                 .chart_label
                 .replace(
                     "{day}",
-                    &peak.map_or_else(|| "—".into(), |(d, _)| d.to_string()),
+                    &peak.map_or_else(
+                        || "—".into(),
+                        |(day, _)| date_range(*day, *day, self.language),
+                    ),
                 )
                 .replace(
                     "{value}",
@@ -387,8 +418,10 @@ impl UsageChart {
                 .texts()
                 .dashboard
                 .history_summary
-                .replace("{start}", &values[0].0.to_string())
-                .replace("{end}", &values[values.len() - 1].0.to_string())
+                .replace(
+                    "{range}",
+                    &date_range(values[0].0, values[values.len() - 1].0, self.language),
+                )
                 .replace(
                     "{value}",
                     &format_bytes(
@@ -413,6 +446,45 @@ mod tests {
         assert_eq!(format_gb(12_400_000_000, Language::Tr), "12,4");
         assert_eq!(format_gb(12_400_000_000, Language::En), "12.4");
         assert_eq!(format_rate(1_800_000, Language::Tr), "1,8 MB/s");
+    }
+    #[test]
+    fn chart_dates_read_like_dates_in_both_languages() {
+        let range = |start, end, language| {
+            date_range(
+                LocalDate::parse(start).unwrap(),
+                LocalDate::parse(end).unwrap(),
+                language,
+            )
+        };
+        for (start, end, tr, en) in [
+            (
+                "2026-11-01",
+                "2026-11-09",
+                "1 – 9 Kasım 2026",
+                "1 – 9 November 2026",
+            ),
+            (
+                "2026-10-28",
+                "2026-11-03",
+                "28 Ekim – 3 Kasım 2026",
+                "28 October – 3 November 2026",
+            ),
+            (
+                "2026-12-29",
+                "2027-01-04",
+                "29 Aralık 2026 – 4 Ocak 2027",
+                "29 December 2026 – 4 January 2027",
+            ),
+            (
+                "2026-11-09",
+                "2026-11-09",
+                "9 Kasım 2026",
+                "9 November 2026",
+            ),
+        ] {
+            assert_eq!(range(start, end, Language::Tr), tr);
+            assert_eq!(range(start, end, Language::En), en);
+        }
     }
     #[test]
     fn daily_limit_line_is_remaining_over_remaining_days() {

@@ -1,7 +1,7 @@
 use crate::ui::{
     confirm::confirm_destructive_action,
     controller::UiController,
-    form::Form,
+    form::{choice_entry, choice_model, chosen, Form},
     i18n::Texts,
     list_page::ListPage,
     primary::{
@@ -110,20 +110,109 @@ pub fn delete_candidate(profile: &Profile, lane_id: &LaneId) -> Result<Profile, 
     Ok(candidate)
 }
 
-fn interfaces() -> Result<Vec<String>, String> {
-    let entries = std::fs::read_dir("/sys/class/net").map_err(|error| error.to_string())?;
+/// What an interface is, as far as the kernel describes it. The order is the
+/// order of the list: real links first, bridges and containers last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum InterfaceKind {
+    Ethernet,
+    Wifi,
+    Mobile,
+    /// A USB adapter: a modem or a wired card, the kernel does not say which.
+    Usb,
+    Vpn,
+    Virtual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InterfaceChoice {
+    name: String,
+    kind: InterfaceKind,
+}
+
+impl InterfaceChoice {
+    fn kind_label(&self, texts: Texts) -> &'static str {
+        match self.kind {
+            InterfaceKind::Ethernet => texts.ux.kind_ethernet,
+            InterfaceKind::Wifi => texts.ux.kind_wifi,
+            InterfaceKind::Mobile => texts.ux.kind_mobile,
+            InterfaceKind::Usb => texts.ux.kind_usb,
+            InterfaceKind::Vpn => texts.ux.kind_vpn,
+            InterfaceKind::Virtual => texts.ux.kind_virtual,
+        }
+    }
+    fn label(&self, texts: Texts) -> String {
+        format!("{} ({})", self.kind_label(texts), self.name)
+    }
+}
+
+/// Reads one `/sys/class/net/<name>` directory.
+fn interface_kind(directory: &std::path::Path) -> InterfaceKind {
+    let read = |file: &str| std::fs::read_to_string(directory.join(file)).unwrap_or_default();
+    let device_type = read("uevent")
+        .lines()
+        .find_map(|line| line.strip_prefix("DEVTYPE=").map(str::to_owned))
+        .unwrap_or_default();
+    let on_usb = std::fs::read_link(directory.join("device/subsystem"))
+        .is_ok_and(|target| target.ends_with("usb"));
+    // 65534 is ARPHRD_NONE: tunnels without a link layer.
+    if directory.join("tun_flags").exists()
+        || device_type == "wireguard"
+        || (read("type").trim() == "65534" && !directory.join("device").exists())
+    {
+        InterfaceKind::Vpn
+    } else if directory.join("wireless").exists() || device_type == "wlan" {
+        InterfaceKind::Wifi
+    } else if device_type == "wwan" {
+        InterfaceKind::Mobile
+    } else if on_usb {
+        InterfaceKind::Usb
+    } else if directory.join("device").exists() {
+        InterfaceKind::Ethernet
+    } else {
+        InterfaceKind::Virtual
+    }
+}
+
+fn interfaces_in(root: &std::path::Path) -> Result<Vec<InterfaceChoice>, String> {
+    let entries = std::fs::read_dir(root).map_err(|error| error.to_string())?;
     let mut interfaces = entries
         .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter_map(|entry| {
+            Some(InterfaceChoice {
+                name: entry.file_name().into_string().ok()?,
+                kind: interface_kind(&entry.path()),
+            })
+        })
         .collect::<Vec<_>>();
-    interfaces.sort();
+    interfaces.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
     Ok(interfaces)
 }
 
-fn discover_interfaces(callback: impl FnOnce(Result<Vec<String>, String>) + 'static) {
+/// Loopback never leads anywhere; a lane already saved on it stays visible.
+fn offered_interfaces(
+    mut found: Vec<InterfaceChoice>,
+    saved: Option<&str>,
+) -> Vec<InterfaceChoice> {
+    found.retain(|choice| choice.name != "lo" || saved == Some("lo"));
+    found
+}
+
+/// "Wi-Fi", or "Wi-Fi (wlp2s0)" when that name is taken.
+fn suggested_name(profile: &Profile, choice: &InterfaceChoice, texts: Texts) -> String {
+    let short = choice.kind_label(texts);
+    if canonical_lane_name(profile, None, short).is_ok() {
+        short.to_owned()
+    } else {
+        choice.label(texts)
+    }
+}
+
+fn discover_interfaces(callback: impl FnOnce(Result<Vec<InterfaceChoice>, String>) + 'static) {
     let (sender, receiver) = async_channel::bounded(1);
     std::thread::spawn(move || {
-        sender.send_blocking(interfaces()).ok();
+        sender
+            .send_blocking(interfaces_in(std::path::Path::new("/sys/class/net")))
+            .ok();
     });
     glib::MainContext::ref_thread_default().spawn_local(async move {
         if let Ok(result) = receiver.recv().await {
@@ -150,7 +239,7 @@ pub fn open_connection_editor(
     let form = Form::new(
         parent,
         if editing.is_some() {
-            texts.ux.edit
+            texts.ux.edit_connection
         } else {
             texts.ux.add_connection
         },
@@ -166,8 +255,10 @@ pub fn open_connection_editor(
         )
         .build();
     name.set_widget_name("connection-name");
-    let interface = gtk::DropDown::new(None::<&gtk::StringList>, None::<&gtk::Expression>);
-    interface.set_selected(gtk::INVALID_LIST_POSITION);
+    let interface = gtk::DropDown::new(
+        Some(&choice_model(texts.select_interface, &[])),
+        None::<&gtk::Expression>,
+    );
     interface.set_widget_name("connection-interface");
     let policy = gtk::DropDown::from_strings(&[
         texts.ux.fail_block,
@@ -185,14 +276,35 @@ pub fn open_connection_editor(
         .xalign(0.0)
         .visible(policy.selected() != 0)
         .build();
+    warning.add_css_class("warning");
     let warning_copy = warning.clone();
     policy.connect_selected_notify(move |policy| warning_copy.set_visible(policy.selected() != 0));
+    // The interface comes first: choosing it can fill in the name.
+    form.field(texts.ux.interface, &interface);
     form.field(texts.lane_name, &name);
-    form.field(texts.ux.connection, &interface);
     form.field(texts.ux.failure_policy, &policy);
     form.fields.append(&warning);
     form.submit.set_sensitive(false);
-    let available = Rc::new(RefCell::new(Vec::<String>::new()));
+    let available = Rc::new(RefCell::new(Vec::<InterfaceChoice>::new()));
+    if editing.is_none() {
+        let available = available.clone();
+        let profile = profile.clone();
+        let name = name.clone();
+        let suggested = RefCell::new(String::new());
+        interface.connect_selected_notify(move |interface| {
+            // Never replace a name the user typed.
+            if !name.text().is_empty() && name.text() != *suggested.borrow() {
+                return;
+            }
+            let available = available.borrow();
+            let Some(choice) = chosen(interface).and_then(|index| available.get(index)) else {
+                return;
+            };
+            let proposal = suggested_name(&profile.borrow(), choice, texts);
+            *suggested.borrow_mut() = proposal.clone();
+            name.set_text(&proposal);
+        });
+    }
     let choices = available.clone();
     let dropdown = interface.clone();
     let form_ready = form.clone();
@@ -204,17 +316,18 @@ pub fn open_connection_editor(
             return;
         }
         match result {
-            Ok(names) => {
-                let labels = names.iter().map(String::as_str).collect::<Vec<_>>();
-                dropdown.set_model(Some(&gtk::StringList::new(&labels)));
-                dropdown.set_selected(
-                    selected
-                        .as_ref()
-                        .and_then(|selected| names.iter().position(|name| name == selected))
-                        .map(|i| i as u32)
-                        .unwrap_or(gtk::INVALID_LIST_POSITION),
-                );
-                *choices.borrow_mut() = names;
+            Ok(found) => {
+                let found = offered_interfaces(found, selected.as_deref());
+                let labels = found
+                    .iter()
+                    .map(|choice| choice.label(texts))
+                    .collect::<Vec<_>>();
+                let labels = labels.iter().map(String::as_str).collect::<Vec<_>>();
+                dropdown.set_model(Some(&choice_model(texts.select_interface, &labels)));
+                dropdown.set_selected(choice_entry(selected.as_ref().and_then(|selected| {
+                    found.iter().position(|choice| &choice.name == selected)
+                })));
+                *choices.borrow_mut() = found;
                 form_ready.submit.set_sensitive(true);
             }
             Err(_) => {
@@ -224,18 +337,20 @@ pub fn open_connection_editor(
         }
     });
     let submit_form = form.clone();
-    let initial_focus = name.clone();
+    let initial_focus = interface.clone();
     let handler = form.submit.connect_clicked(move |_| {
         if !submit_form.begin_submit() {
             return;
         }
+        let Some(chosen_interface) = chosen(&interface)
+            .and_then(|index| available.borrow().get(index).map(|c| c.name.clone()))
+        else {
+            submit_form.error(texts.select_interface, &interface);
+            return;
+        };
         let draft = LaneDraft {
             name: name.text().to_string(),
-            interface: available
-                .borrow()
-                .get(interface.selected() as usize)
-                .cloned()
-                .unwrap_or_default(),
+            interface: chosen_interface,
             failure_policy: match policy.selected() {
                 1 => LaneFailurePolicy::Direct,
                 2 => LaneFailurePolicy::Inactive,
@@ -253,7 +368,11 @@ pub fn open_connection_editor(
                 return;
             }
             let current = profile.borrow().clone();
-            let names = result.unwrap_or_default();
+            let names = result
+                .unwrap_or_default()
+                .into_iter()
+                .map(|choice| choice.name)
+                .collect::<Vec<_>>();
             match validate_lane_draft(&current, editing.as_ref(), &draft, &names) {
                 Ok(draft) => {
                     let mut candidate = current;
@@ -335,7 +454,8 @@ struct PrimaryControls {
     combo: adw::ComboRow,
     /// Which new traffic the policy manages (`routing-scope`).
     scope: adw::ComboRow,
-    backups: adw::PreferencesGroup,
+    /// The approved order as its subtitle; the choices unfold below it.
+    backups: adw::ExpanderRow,
     automatic: gtk::Switch,
     backup_rows: RefCell<Vec<adw::ActionRow>>,
     rendered: RefCell<Option<PrimaryRenderKey>>,
@@ -375,13 +495,14 @@ impl PrimaryControls {
             .activatable_widget(&automatic)
             .build();
         automatic_row.add_suffix(&automatic);
-        group.add(&scope);
-        group.add(&combo);
-        group.add(&automatic_row);
-        let backups = adw::PreferencesGroup::builder()
+        let backups = adw::ExpanderRow::builder()
             .title(texts.primary.backups)
-            .description(texts.primary.backups_description)
             .build();
+        backups.set_widget_name("primary-backups");
+        group.add(&combo);
+        group.add(&backups);
+        group.add(&automatic_row);
+        group.add(&scope);
         let feedback = gtk::Label::builder()
             .wrap(true)
             .xalign(0.0)
@@ -465,6 +586,7 @@ pub struct ConnectionsPage {
     primary: Rc<PrimaryControls>,
     controller: Rc<UiController>,
     usage_rows: RefCell<Vec<(LaneId, adw::ActionRow, gtk::Box)>>,
+    role_boxes: RefCell<Vec<(LaneId, gtk::Box)>>,
 }
 
 impl ConnectionsPage {
@@ -496,12 +618,12 @@ impl ConnectionsPage {
             primary,
             controller,
             usage_rows: RefCell::new(vec![]),
+            role_boxes: RefCell::new(vec![]),
         };
         // Below the connection list: Add stays the first control of the page.
-        page.list.root.append(&page.primary.group);
-        page.list.root.append(&page.primary.feedback);
-        page.list.root.append(&page.primary.backups);
-        page.list.root.append(&page.system_primary.root);
+        page.list.body.append(&page.primary.group);
+        page.list.body.append(&page.primary.feedback);
+        page.list.body.append(&page.system_primary.root);
         page.connect_primary_controls();
         page.refresh_system_default();
         let parent = page.parent.clone();
@@ -650,15 +772,20 @@ impl ConnectionsPage {
         self.list.add.set_sensitive(editing_enabled);
         self.list.group.set_sensitive(editing_enabled);
         self.primary.group.set_sensitive(editing_enabled);
-        self.primary.backups.set_sensitive(editing_enabled);
         render_primary(&self.primary);
         let profile = self.profile.borrow().clone();
+        // Primary, backups and system priority all choose between connections.
+        let configurable = !profile.lanes.is_empty() || profile.routing != RoutingPolicy::default();
+        self.primary.group.set_visible(configurable);
+        self.system_primary.root.set_visible(configurable);
         self.update_usage();
+        self.update_roles(&profile);
         if self.rendered.borrow().as_ref() == Some(&profile.lanes) {
             return;
         }
         *self.rendered.borrow_mut() = Some(profile.lanes.clone());
         self.usage_rows.borrow_mut().clear();
+        self.role_boxes.borrow_mut().clear();
         for row in self.rows.borrow_mut().drain(..) {
             self.list.group.remove(&row);
         }
@@ -669,6 +796,9 @@ impl ConnectionsPage {
                 .activatable(true)
                 .build();
             row.set_widget_name(&format!("lane-row-{}", lane.id.as_str()));
+            let roles = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row.add_suffix(&roles);
+            self.role_boxes.borrow_mut().push((lane.id.clone(), roles));
             let usage_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
             usage_box.set_valign(gtk::Align::Center);
             row.add_suffix(&usage_box);
@@ -783,6 +913,19 @@ impl ConnectionsPage {
             self.rows.borrow_mut().push(row);
         }
         self.update_usage();
+        self.update_roles(&profile);
+    }
+
+    /// The saved role of each connection, on its own row.
+    fn update_roles(&self, profile: &Profile) {
+        for (id, roles) in self.role_boxes.borrow().iter() {
+            while let Some(child) = roles.first_child() {
+                roles.remove(&child);
+            }
+            if let Some(role) = saved_role(profile, id, self.texts) {
+                roles.append(&crate::ui::style::badge(&role));
+            }
+        }
     }
 
     fn update_usage(&self) {
@@ -792,9 +935,7 @@ impl ConnectionsPage {
             let Some(lane) = profile.lanes.iter().find(|lane| &lane.id == id) else {
                 continue;
             };
-            let usage = session
-                .usage()
-                .and_then(|report| report.lanes.iter().find(|u| &u.lane_id == id));
+            let usage = session.lane_usage(lane);
             let texts = self.texts.usage;
             let language = self.texts.language;
             let subtitle = match usage {
@@ -814,10 +955,8 @@ impl ConnectionsPage {
                         .replace("{down}", &format_bytes(usage.today.rx, language))
                         .replace("{up}", &format_bytes(usage.today.tx, language)),
                 },
-                None if session.usage().is_none() && session.usage_error().is_some() => {
-                    self.texts.ux.request_failed.to_owned()
-                }
-                None => self.texts.ux.checking.to_owned(),
+                None if session.usage_loading() => self.texts.dashboard.usage_loading.to_owned(),
+                None => self.texts.dashboard.usage_unavailable.to_owned(),
             };
             let subtitle = if usage.is_some_and(|usage| !usage.available && usage.quota.is_some()) {
                 format!("{subtitle} · {}", texts.not_connected)
@@ -827,7 +966,6 @@ impl ConnectionsPage {
             row.set_tooltip_text(
                 session
                     .usage_error()
-                    .filter(|_| session.usage().is_none())
                     .map(|error| error.to_string())
                     .as_deref(),
             );
@@ -851,8 +989,12 @@ impl ConnectionsPage {
                         .replace("{percent}", &format!("{percent:.0}")),
                 ));
                 badge.add_css_class("caption");
+                badge.set_halign(gtk::Align::End);
                 box_.append(&badge);
                 let bar = QuotaBar::new(quota, language).area;
+                // The same width on every row, so quotas can be compared.
+                bar.set_hexpand(false);
+                bar.set_halign(gtk::Align::End);
                 bar.set_widget_name(&format!("quota-bar-{}", id.as_str()));
                 box_.append(&bar);
             } else if let Some(usage) = usage {
@@ -863,13 +1005,51 @@ impl ConnectionsPage {
                 // page on narrow ones.
                 label.set_wrap(true);
                 label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-                label.set_max_width_chars(28);
+                label.set_max_width_chars(40);
+                // Ask for one line instead of the narrowest wrap. The property
+                // is newer (GTK 4.6) than the API level this crate builds with.
+                if let Some(one_line) = label
+                    .find_property("natural-wrap-mode")
+                    .and_then(|property| glib::EnumClass::new(property.value_type()))
+                    .and_then(|modes| modes.to_value_by_nick("none"))
+                {
+                    label.set_property_from_value("natural-wrap-mode", &one_line);
+                }
                 label.set_width_chars(10);
                 label.set_justify(gtk::Justification::Right);
                 label.set_xalign(1.0);
                 box_.append(&label);
             }
         }
+    }
+}
+
+/// "Primary", or "Backup 2" with its place in the approved order.
+fn saved_role(profile: &Profile, id: &LaneId, texts: Texts) -> Option<String> {
+    if profile.routing.primary == PrimarySelection::Lane(id.clone()) {
+        return Some(texts.dashboard.role_primary.to_owned());
+    }
+    let place = profile.routing.backups.iter().position(|b| b == id)?;
+    Some(if profile.routing.backups.len() > 1 {
+        format!("{} {}", texts.dashboard.role_backup, place + 1)
+    } else {
+        texts.dashboard.role_backup.to_owned()
+    })
+}
+
+/// The approved backups in the order they are tried.
+fn backup_order(profile: &Profile, texts: Texts) -> String {
+    let names = profile
+        .routing
+        .backups
+        .iter()
+        .filter_map(|id| profile.lanes.iter().find(|lane| &lane.id == id))
+        .map(|lane| lane.name.as_str())
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        texts.primary.backups_none.to_owned()
+    } else {
+        names.join(" → ")
     }
 }
 
@@ -890,8 +1070,6 @@ fn save_primary_draft(controls: &Rc<PrimaryControls>, current: &Profile, draft: 
     }
 }
 
-/// Rebuilds the controls only when the policy, lanes or OS default changed;
-/// programmatic selection never triggers the change dialog.
 /// The confirmation gate for a pending primary or scope change. Only Confirm
 /// saves; Cancel, Escape and closing the dialog discard the draft.
 fn confirm_primary_change(
@@ -947,6 +1125,8 @@ fn confirm_primary_change(
     );
 }
 
+/// Rebuilds the controls only when the policy, lanes or OS default changed;
+/// programmatic selection never triggers the change dialog.
 fn render_primary(controls: &Rc<PrimaryControls>) {
     let profile = controls.live.borrow().clone();
     let profile = &profile;
@@ -1004,6 +1184,9 @@ fn render_primary(controls: &Rc<PrimaryControls>) {
         .collect::<Vec<_>>();
     ordered.extend(others);
     controls.backups.set_visible(!ordered.is_empty());
+    controls
+        .backups
+        .set_subtitle(&glib::markup_escape_text(&backup_order(profile, texts)));
     for id in &ordered {
         let Some(lane) = profile.lanes.iter().find(|lane| &lane.id == id) else {
             continue;
@@ -1083,7 +1266,7 @@ fn render_primary(controls: &Rc<PrimaryControls>) {
             let lower = change(Some(1), false);
             down.connect_clicked(move |_| lower());
         }
-        controls.backups.add(&row);
+        controls.backups.add_row(&row);
         controls.backup_rows.borrow_mut().push(row);
     }
     *controls.rendered.borrow_mut() = Some(key);
@@ -1143,6 +1326,100 @@ mod tests {
             rules: vec![],
         }
     }
+    #[test]
+    fn interfaces_are_named_by_kind_with_real_links_first() {
+        use crate::ui::i18n::LanguageTexts;
+        let root = tempfile::TempDir::new().unwrap();
+        let interface = |name: &str, files: &[(&str, &str)], usb: bool| {
+            let directory = root.path().join(name);
+            std::fs::create_dir(&directory).unwrap();
+            for (file, content) in files {
+                if let Some(folder) = file.strip_suffix('/') {
+                    std::fs::create_dir(directory.join(folder)).unwrap();
+                } else {
+                    std::fs::write(directory.join(file), content).unwrap();
+                }
+            }
+            if usb {
+                std::os::unix::fs::symlink("/sys/bus/usb", directory.join("device/subsystem"))
+                    .unwrap();
+            }
+        };
+        interface("lo", &[("type", "772\n")], false);
+        interface("virbr0", &[("type", "1\n"), ("bridge/", "")], false);
+        interface("tun0", &[("type", "65534\n"), ("tun_flags", "0x1")], false);
+        interface("wg0", &[("uevent", "DEVTYPE=wireguard\n")], false);
+        interface("usb0", &[("type", "1\n"), ("device/", "")], true);
+        interface(
+            "wwan0",
+            &[("uevent", "DEVTYPE=wwan\n"), ("device/", "")],
+            false,
+        );
+        interface("wlx00", &[("wireless/", ""), ("device/", "")], true);
+        interface("enp1s0", &[("type", "1\n"), ("device/", "")], false);
+
+        let found = interfaces_in(root.path()).unwrap();
+        let texts = routelane::config::Language::Tr.texts();
+        let labels = |saved| {
+            offered_interfaces(found.clone(), saved)
+                .iter()
+                .map(|choice| choice.label(texts))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(None),
+            [
+                "Ethernet (enp1s0)",
+                "Wi-Fi (wlx00)",
+                "Mobil internet (wwan0)",
+                "USB bağlantısı (usb0)",
+                "VPN (tun0)",
+                "VPN (wg0)",
+                "Sanal ağ (virbr0)",
+            ]
+        );
+        assert_eq!(labels(Some("lo")).len(), 8, "a saved choice stays visible");
+
+        let vpn = found.iter().find(|choice| choice.name == "wg0").unwrap();
+        let mut taken = profile();
+        assert_eq!(suggested_name(&taken, vpn, texts), "VPN (wg0)");
+        taken.lanes.clear();
+        assert_eq!(suggested_name(&taken, vpn, texts), "VPN");
+    }
+
+    #[test]
+    fn roles_and_backup_order_follow_the_saved_policy() {
+        use crate::ui::i18n::LanguageTexts;
+        let texts = routelane::config::Language::Tr.texts();
+        let mut p = profile();
+        for id in ["wifi", "mobile"] {
+            p.lanes.push(Lane {
+                id: id.into(),
+                name: id.into(),
+                interface: id.into(),
+                ..p.lanes[0].clone()
+            });
+        }
+        assert_eq!(saved_role(&p, &"vpn".into(), texts), None);
+        assert_eq!(backup_order(&p, texts), texts.primary.backups_none);
+        p.routing.primary = PrimarySelection::Lane("vpn".into());
+        p.routing.backups = vec!["mobile".into()];
+        assert_eq!(
+            saved_role(&p, &"vpn".into(), texts).as_deref(),
+            Some("Ana bağlantı")
+        );
+        assert_eq!(
+            saved_role(&p, &"mobile".into(), texts).as_deref(),
+            Some("Yedek")
+        );
+        p.routing.backups.push("wifi".into());
+        assert_eq!(
+            saved_role(&p, &"wifi".into(), texts).as_deref(),
+            Some("Yedek 2")
+        );
+        assert_eq!(backup_order(&p, texts), "mobile → wifi");
+    }
+
     #[test]
     fn missing_interface_is_not_replaced_by_first_entry() {
         let draft = LaneDraft {

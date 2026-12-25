@@ -13,6 +13,7 @@ fn settings(metric: Option<i64>) -> Settings {
 struct Fake {
     current: Snapshot,
     writes: usize,
+    update_error: Option<WriteFailure>,
     fail_reapply: bool,
 }
 impl Fake {
@@ -37,6 +38,7 @@ impl Fake {
                 ready: true,
             },
             writes: 0,
+            update_error: None,
             fail_reapply: false,
         }
     }
@@ -46,7 +48,19 @@ impl Backend for Fake {
     async fn snapshot(&mut self, _: &str) -> Result<Snapshot> {
         Ok(self.current.clone())
     }
-    async fn update(&mut self, expected: &Snapshot, metric: Option<i64>) -> Result<()> {
+    async fn update(
+        &mut self,
+        expected: &Snapshot,
+        metric: Option<i64>,
+        before_dispatch: BeforeDispatch<'_>,
+    ) -> WriteResult {
+        let failure = self.update_error.take();
+        if !matches!(failure, Some(WriteFailure::NotDispatched(_))) {
+            before_dispatch()?;
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
         assert_eq!(
             expected.saved_version, self.current.saved_version,
             "CAS protects other writers"
@@ -71,9 +85,18 @@ impl Backend for Fake {
         self.current.saved_version += 1;
         Ok(())
     }
-    async fn reapply(&mut self, expected: &Snapshot, metric: Option<i64>) -> Result<()> {
+    async fn reapply(
+        &mut self,
+        expected: &Snapshot,
+        metric: Option<i64>,
+        before_dispatch: BeforeDispatch<'_>,
+    ) -> WriteResult {
+        before_dispatch()?;
         if self.fail_reapply {
-            return Err(Error::new(ErrorKind::Authorization, "denied"));
+            return Err(WriteFailure::Rejected(Error::new(
+                ErrorKind::Authorization,
+                "denied",
+            )));
         }
         assert_eq!(expected.applied_version, self.current.applied_version);
         self.writes += 1;
@@ -152,6 +175,76 @@ async fn stale_confirmation_never_changes_network() {
     );
     assert_eq!(backend.writes, 0);
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn failed_first_save_without_a_write_allows_a_fresh_attempt() {
+    for error in [
+        Error::new(ErrorKind::Unavailable, "preflight failed"),
+        Error::new(ErrorKind::Stale, "preflight version changed"),
+        Error::new(ErrorKind::Authorization, "update rejected"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.json");
+        let mut backend = Fake::new();
+        let approval = inspect(&mut backend, &path, "eth0").await.unwrap().approval;
+        let kind = error.kind;
+        backend.update_error = Some(if kind == ErrorKind::Authorization {
+            WriteFailure::Rejected(error)
+        } else {
+            WriteFailure::NotDispatched(error)
+        });
+        assert_eq!(
+            make_primary(&mut backend, &path, &approval)
+                .await
+                .unwrap_err()
+                .kind,
+            kind
+        );
+        let next = inspect(&mut backend, &path, "eth0").await.unwrap();
+        assert!(!next.has_record && !next.can_restore, "{kind:?}");
+        make_primary(&mut backend, &path, &next.approval)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn lost_save_reply_blocks_both_retry_and_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.json");
+    let mut backend = Fake::new();
+    let approval = inspect(&mut backend, &path, "eth0").await.unwrap().approval;
+    backend.update_error = Some(WriteFailure::Ambiguous(Error::new(
+        ErrorKind::Incomplete,
+        "reply lost",
+    )));
+    assert!(make_primary(&mut backend, &path, &approval).await.is_err());
+    let next = inspect(&mut backend, &path, "eth0").await.unwrap();
+    assert!(next.has_record && !next.can_restore);
+    assert!(restore(&mut backend, &path, &next.approval).await.is_err());
+    assert!(make_primary(&mut backend, &path, &next.approval)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn rejected_restore_preserves_the_original_record_for_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.json");
+    let mut backend = Fake::new();
+    let approval = inspect(&mut backend, &path, "eth0").await.unwrap().approval;
+    make_primary(&mut backend, &path, &approval).await.unwrap();
+    let view = inspect(&mut backend, &path, "eth0").await.unwrap();
+    backend.update_error = Some(WriteFailure::Rejected(Error::new(
+        ErrorKind::Authorization,
+        "restore rejected",
+    )));
+    assert!(restore(&mut backend, &path, &view.approval).await.is_err());
+    let next = inspect(&mut backend, &path, "eth0").await.unwrap();
+    assert!(next.has_record && next.can_restore);
+    restore(&mut backend, &path, &next.approval).await.unwrap();
+    assert_eq!(metric(&backend.current.saved).unwrap(), None);
 }
 
 #[tokio::test]

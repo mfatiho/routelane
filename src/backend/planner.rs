@@ -10,7 +10,7 @@ use crate::domain::{
 
 use super::plan::{
     CompiledAction, CompiledRule, CompiledTarget, KernelPlan, LaneAvailability, LanePlan,
-    ResolutionSnapshot, MARK_BASE, RULE_PRIORITY_BASE, TABLE_BASE,
+    ResolutionSnapshot, MARK_BASE, MARK_MAX, RULE_PRIORITY_BASE, TABLE_BASE,
 };
 use super::{FamilyExit, IpFamily, PrimaryDecision, PrimarySelector, TopologySnapshot};
 
@@ -25,6 +25,11 @@ pub enum Capability {
 pub enum PlanError {
     Domain(DomainError),
     ProfileInactive,
+    LaneSlotsExhausted,
+    ApplicationBlockConflict {
+        steering: RuleId,
+        block: RuleId,
+    },
     InvalidPrimaryExit {
         lane_id: LaneId,
         family: IpFamily,
@@ -49,7 +54,8 @@ pub fn compile_profile_with_primary(
     primary: &PrimaryDecision,
     generation: u64,
 ) -> Result<KernelPlan, PlanError> {
-    compile_profile_inner(profile, topology, resolutions, primary, generation)
+    check_application_blocks(profile, resolutions)?;
+    compile_profile_inner(profile, topology, resolutions, primary, generation, None)
 }
 
 pub fn compile_profile(
@@ -63,15 +69,21 @@ pub fn compile_profile(
         topology,
         std::time::Duration::ZERO,
     );
-    compile_profile_inner(profile, topology, resolutions, &decision, generation)
+    check_application_blocks(profile, resolutions)?;
+    compile_profile_inner(profile, topology, resolutions, &decision, generation, None)
 }
 
-fn compile_profile_inner(
+/// The helper supplies only a validated, committed plan and the first slot
+/// never assigned in this runtime. Preview builds start with a fresh range.
+/// Whoever authorizes the profile runs `check_application_blocks` first; a
+/// refresh does not, so an armed policy can always follow its lanes.
+pub(super) fn compile_profile_inner(
     profile: &Profile,
     topology: &TopologySnapshot,
     resolutions: &ResolutionSnapshot,
     primary: &PrimaryDecision,
     generation: u64,
+    live: Option<(&KernelPlan, u32)>,
 ) -> Result<KernelPlan, PlanError> {
     if !profile.enabled {
         return Err(PlanError::ProfileInactive);
@@ -81,11 +93,24 @@ fn compile_profile_inner(
     let mut lanes = profile.lanes.iter().collect::<Vec<_>>();
     lanes.sort_by(|left, right| left.id.cmp(&right.id));
 
-    let lane_plans = lanes
-        .iter()
-        .enumerate()
-        .map(|(slot, lane)| compile_lane(lane, topology, slot as u32))
-        .collect::<Vec<_>>();
+    let mut next_slot = live.map_or(0, |(_, next)| next);
+    let mut lane_plans = Vec::with_capacity(lanes.len());
+    for lane in lanes {
+        let previous = live.and_then(|(plan, _)| {
+            plan.lanes
+                .iter()
+                .find(|old| old.id == lane.id && old.interface == lane.interface.as_str())
+        });
+        let slot = match previous {
+            Some(old) => old.mark - MARK_BASE,
+            None if next_slot <= MARK_MAX - MARK_BASE => {
+                next_slot += 1;
+                next_slot - 1
+            }
+            None => return Err(PlanError::LaneSlotsExhausted),
+        };
+        lane_plans.push(compile_lane(lane, topology, slot));
+    }
     let profile_lanes_by_id = profile
         .lanes
         .iter()
@@ -126,7 +151,11 @@ fn compile_profile_inner(
     rules.sort_by(|left, right| left.execution_cmp(right));
 
     let mut compiled_rules = Vec::new();
+    let mut explicit_blocks = BTreeSet::new();
     for rule in rules {
+        if matches!(rule.action, RuleAction::Block) {
+            explicit_blocks.insert(&rule.id);
+        }
         compile_rule(
             rule,
             resolutions,
@@ -136,6 +165,7 @@ fn compile_profile_inner(
             &mut compiled_rules,
         )?;
     }
+    prioritize_applications(&mut compiled_rules, &explicit_blocks);
 
     // Distinct domains can resolve to the same network and verdict. Keep the
     // first match in execution order; never merge different actions or families.
@@ -152,6 +182,139 @@ fn compile_profile_inner(
         lanes: lane_plans,
         rules: compiled_rules,
     })
+}
+
+/// How an earlier destination relates to a later explicit block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Overlap {
+    None,
+    Partial,
+    Covers,
+}
+
+fn overlap(earlier: &CompiledTarget, block: &CompiledTarget) -> Overlap {
+    match (earlier, block) {
+        (CompiledTarget::Any, _) => Overlap::Covers,
+        (CompiledTarget::Network(a), CompiledTarget::Network(b)) if a.contains(b) => {
+            Overlap::Covers
+        }
+        (CompiledTarget::Network(a), CompiledTarget::Network(b)) if !b.contains(a) => Overlap::None,
+        _ => Overlap::Partial,
+    }
+}
+
+/// An application rule moves ahead of destination steering, but a destination
+/// Block must still protect its traffic. Moving that block ahead of a partially
+/// overlapping earlier route would also block other apps' traffic, so the
+/// combination is refused. The answer covers every lane state: links coming and
+/// going after authorization must never make an armed policy uncompilable.
+pub(crate) fn check_application_blocks(
+    profile: &Profile,
+    resolutions: &ResolutionSnapshot,
+) -> Result<(), PlanError> {
+    let mut rules = profile
+        .rules
+        .iter()
+        .filter(|rule| rule.enabled)
+        .collect::<Vec<_>>();
+    if !rules
+        .iter()
+        .any(|rule| matches!(rule.source, RuleSource::Application(_)))
+    {
+        return Ok(());
+    }
+    rules.sort_by(|left, right| left.execution_cmp(right));
+
+    // (rule, target, the lane whose absence removes the rule from the plan)
+    let mut steering: Vec<(&RuleId, CompiledTarget, Option<&LaneId>)> = Vec::new();
+    for rule in rules {
+        // Unresolved or unsupported targets are reported by the compiler.
+        let targets = match (&rule.source, &rule.target) {
+            (RuleSource::Application(_), _) => continue,
+            (_, RuleTarget::Any) => vec![CompiledTarget::Any],
+            (_, RuleTarget::Ip(address)) => vec![CompiledTarget::Network(host_network(*address))],
+            (_, RuleTarget::Cidr(network)) => vec![CompiledTarget::Network(network.trunc())],
+            (_, RuleTarget::Domain(_)) => resolutions
+                .addresses(&rule.id)
+                .unwrap_or_default()
+                .iter()
+                .map(|network| CompiledTarget::Network(network.trunc()))
+                .collect(),
+            _ => continue,
+        };
+        if !matches!(rule.action, RuleAction::Block) {
+            let vanishes_with = match &rule.action {
+                RuleAction::Route(id) => profile
+                    .lanes
+                    .iter()
+                    .find(|lane| {
+                        &lane.id == id && lane.failure_policy == LaneFailurePolicy::Inactive
+                    })
+                    .map(|lane| &lane.id),
+                _ => None,
+            };
+            steering.extend(
+                targets
+                    .into_iter()
+                    .map(|target| (&rule.id, target, vanishes_with)),
+            );
+            continue;
+        }
+        for target in &targets {
+            // A cover hides the block from a partial overlap only if it is
+            // there whenever that overlap is.
+            let hidden = |lane: Option<&LaneId>| {
+                steering.iter().any(|(_, earlier, vanishes_with)| {
+                    overlap(earlier, target) == Overlap::Covers
+                        && (vanishes_with.is_none() || *vanishes_with == lane)
+                })
+            };
+            if let Some((id, ..)) = steering.iter().rev().find(|(_, earlier, lane)| {
+                overlap(earlier, target) == Overlap::Partial && !hidden(*lane)
+            }) {
+                return Err(PlanError::ApplicationBlockConflict {
+                    steering: (*id).clone(),
+                    block: rule.id.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reachable explicit blocks, then applications, then the remaining rules in
+/// execution order. A block behind any overlapping route keeps its place:
+/// `check_application_blocks` has already refused the ambiguous cases.
+fn prioritize_applications(rules: &mut Vec<CompiledRule>, explicit_blocks: &BTreeSet<&RuleId>) {
+    let app_families = rules
+        .iter()
+        .filter(|r| matches!(r.target, CompiledTarget::Cgroup(_)))
+        .map(|r| r.family)
+        .collect::<BTreeSet<_>>();
+    if app_families.is_empty() {
+        return;
+    }
+
+    let mut applications = Vec::new();
+    let mut ordinary: Vec<CompiledRule> = Vec::new();
+    for rule in std::mem::take(rules) {
+        if matches!(rule.target, CompiledTarget::Cgroup(_)) {
+            applications.push(rule);
+        } else if app_families.contains(&rule.family)
+            && explicit_blocks.contains(&rule.id)
+            && ordinary.iter().all(|earlier| {
+                earlier.family != rule.family
+                    || explicit_blocks.contains(&earlier.id)
+                    || overlap(&earlier.target, &rule.target) == Overlap::None
+            })
+        {
+            rules.push(rule);
+        } else {
+            ordinary.push(rule);
+        }
+    }
+    rules.extend(applications);
+    rules.extend(ordinary);
 }
 
 fn compile_lane(lane: &Lane, topology: &TopologySnapshot, slot: u32) -> LanePlan {

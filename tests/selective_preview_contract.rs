@@ -304,6 +304,78 @@ async fn preview(service: &Service, profile: &Profile) -> Result<RoutingPreview,
 }
 
 #[tokio::test]
+async fn preview_refuses_an_ambiguous_application_block_order() {
+    let helper = PreviewHelper::default();
+    helper.observe(Some(vec![]));
+    let service = service(
+        &helper,
+        &UserTopology::default(),
+        &CountingConfig::default(),
+    );
+    let mut profile = primary_fixtures::profile();
+    let mut deny = rule(
+        "deny",
+        RuleTarget::Cidr(net("203.0.113.0/24")),
+        RuleAction::Block,
+    );
+    deny.priority = 20;
+    profile.rules = vec![
+        rule(
+            "host",
+            RuleTarget::Ip("203.0.113.7".parse().unwrap()),
+            route("ethernet"),
+        ),
+        deny,
+        application_rule(),
+    ];
+    assert_eq!(
+        preview(&service, &profile).await,
+        Err("DAEMON_APPLICATION_BLOCK_CONFLICT".into())
+    );
+    profile.rules.pop();
+    assert!(preview(&service, &profile).await.is_ok());
+}
+
+#[tokio::test]
+async fn unbound_apply_cannot_bypass_preview() {
+    let helper = PreviewHelper::default();
+    helper.observe(Some(vec![net(LAB)]));
+    let config = CountingConfig::default();
+    let service = service(&helper, &UserTopology::default(), &config);
+    let response = service
+        .handle(DaemonEnvelope::new(
+            "unbound",
+            DaemonRequest::ApplyProfile(lab_profile(true)),
+        ))
+        .await;
+    assert_eq!(response.error.unwrap().code, "DAEMON_PREVIEW_REQUIRED");
+    assert_eq!(*config.0.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn changing_connected_networks_invalidates_confirmation_before_save() {
+    let helper = PreviewHelper::default();
+    helper.observe(Some(vec![]));
+    let config = CountingConfig::default();
+    let service = service(&helper, &UserTopology::default(), &config);
+    let profile = lab_profile(true);
+    let preview = preview(&service, &profile).await.unwrap();
+    assert!(preview.warnings.is_empty());
+    helper.observe(Some(vec![net(LAB)]));
+    let response = service
+        .handle(DaemonEnvelope::new(
+            "changed",
+            DaemonRequest::ApplyPreviewed {
+                profile,
+                preview: Box::new(preview),
+            },
+        ))
+        .await;
+    assert_eq!(response.error.unwrap().code, "DAEMON_PREVIEW_STALE");
+    assert_eq!(*config.0.lock().unwrap(), 0);
+}
+
+#[tokio::test]
 async fn preview_uses_fresh_root_networks() {
     let helper = PreviewHelper::default();
     let topology = UserTopology::default();

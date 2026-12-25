@@ -1,7 +1,10 @@
 use crate::ui::{i18n::Texts, overview::Tone};
 use gtk4::{self as gtk, prelude::*};
 use libadwaita as adw;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -24,12 +27,26 @@ impl Section {
     }
 }
 
-fn navigation_bar(stack: &gtk::Stack, texts: Texts, labels: bool) -> gtk::Box {
-    let nav = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    nav.set_widget_name(if labels {
-        "navigation-full"
-    } else {
-        "navigation-compact"
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabStyle {
+    /// Icon beside the name.
+    Wide,
+    /// Icon above a small name, for narrow windows.
+    Stacked,
+    /// Icon only, when very large text leaves no room for names.
+    Icons,
+}
+
+fn navigation_bar(stack: &gtk::Stack, texts: Texts, style: TabStyle) -> gtk::Box {
+    let nav = gtk::Box::new(
+        gtk::Orientation::Horizontal,
+        if style == TabStyle::Stacked { 0 } else { 6 },
+    );
+    nav.set_halign(gtk::Align::Center);
+    nav.set_widget_name(match style {
+        TabStyle::Wide => "navigation-full",
+        TabStyle::Stacked => "navigation-compact",
+        TabStyle::Icons => "navigation-icons",
     });
     let mut first: Option<gtk::ToggleButton> = None;
     for (section, label, icon) in [
@@ -51,15 +68,25 @@ fn navigation_bar(stack: &gtk::Stack, texts: Texts, labels: bool) -> gtk::Box {
             "document-open-recent-symbolic",
         ),
     ] {
-        let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let content = if style == TabStyle::Stacked {
+            gtk::Box::new(gtk::Orientation::Vertical, 2)
+        } else {
+            gtk::Box::new(gtk::Orientation::Horizontal, 6)
+        };
         content.append(&gtk::Image::from_icon_name(icon));
-        if labels {
-            content.append(&gtk::Label::new(Some(label)));
+        if style != TabStyle::Icons {
+            let name = gtk::Label::new(Some(label));
+            if style == TabStyle::Stacked {
+                name.add_css_class("caption");
+            }
+            content.append(&name);
         }
         let button = gtk::ToggleButton::builder()
             .child(&content)
             .tooltip_text(label)
             .build();
+        // Quiet tabs: only the current section carries a background.
+        button.add_css_class("flat");
         // Icon-only tabs keep their name for screen readers.
         button.update_property(&[gtk::accessible::Property::Label(label)]);
         button.set_widget_name(section.name());
@@ -120,8 +147,32 @@ pub(crate) fn indicator_description(tone: Tone, texts: Texts) -> &'static str {
 #[derive(Clone)]
 pub struct StatusIndicator {
     pub area: gtk::DrawingArea,
-    style: Rc<Cell<(IndicatorColor, bool)>>,
-    pulsing: Rc<Cell<bool>>,
+    state: Rc<IndicatorState>,
+}
+
+struct IndicatorState {
+    style: Cell<(IndicatorColor, bool)>,
+    tick: RefCell<Option<gtk::TickCallbackId>>,
+}
+
+impl IndicatorState {
+    fn sync(&self, area: &gtk::DrawingArea) {
+        let animate =
+            self.style.get().1 && area.is_mapped() && area.settings().is_gtk_enable_animations();
+        let mut tick = self.tick.borrow_mut();
+        if animate {
+            tick.get_or_insert_with(|| {
+                area.add_tick_callback(|area, _| {
+                    area.queue_draw();
+                    glib::Continue(true)
+                })
+            });
+        } else if let Some(id) = tick.take() {
+            // An unmapped widget gets no more ticks to retire the callback.
+            id.remove();
+        }
+        area.queue_draw();
+    }
 }
 
 impl StatusIndicator {
@@ -133,10 +184,32 @@ impl StatusIndicator {
             .accessible_role(gtk::AccessibleRole::Img)
             .build();
         area.set_widget_name("routing-indicator");
-        let style = Rc::new(Cell::new((IndicatorColor::Dim, false)));
-        let shown = style.clone();
+        let state = Rc::new(IndicatorState {
+            style: Cell::new((IndicatorColor::Dim, false)),
+            tick: RefCell::new(None),
+        });
+        let mapped = state.clone();
+        area.connect_map(move |area| mapped.sync(area));
+        let unmapped = state.clone();
+        area.connect_unmap(move |area| unmapped.sync(area));
+        let settings = area.settings();
+        let weak = area.downgrade();
+        let motion = state.clone();
+        let handler = Cell::new(Some(settings.connect_gtk_enable_animations_notify(
+            move |_| {
+                if let Some(area) = weak.upgrade() {
+                    motion.sync(&area);
+                }
+            },
+        )));
+        area.connect_destroy(move |_| {
+            if let Some(handler) = handler.take() {
+                settings.disconnect(handler);
+            }
+        });
+        let shown = state.clone();
         area.set_draw_func(move |widget, cr, width, height| {
-            let (color, pulse) = shown.get();
+            let (color, _) = shown.style.get();
             let context = widget.style_context();
             let named = |name: &str, fallback: (f32, f32, f32)| {
                 context
@@ -150,7 +223,7 @@ impl StatusIndicator {
                 IndicatorColor::Dim => (context.color(), 0.35),
             };
             // A slow 2 s pulse between full and ~45 % opacity.
-            let phase = if pulse && animations_enabled() {
+            let phase = if shown.tick.borrow().is_some() {
                 let seconds = widget
                     .frame_clock()
                     .map_or(0.0, |clock| clock.frame_time() as f64 / 1_000_000.0);
@@ -170,48 +243,21 @@ impl StatusIndicator {
             cr.arc(cx, cy, radius.max(1.0), 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
         });
-        Self {
-            area,
-            style,
-            pulsing: Rc::new(Cell::new(false)),
-        }
+        Self { area, state }
     }
 
     pub fn set_state(&self, tone: Tone, description: &str) {
-        let style = indicator_style(tone);
-        self.style.set(style);
+        self.state.style.set(indicator_style(tone));
         self.area.set_tooltip_text(Some(description));
         self.area
             .update_property(&[gtk::accessible::Property::Label(description)]);
-        let animate = style.1 && animations_enabled();
-        if animate && !self.pulsing.replace(true) {
-            // Ticks run only while the window is drawn: a hidden window costs nothing.
-            let pulsing = self.pulsing.clone();
-            let style = self.style.clone();
-            self.area.add_tick_callback(move |area, _| {
-                if pulsing.get() && style.get().1 {
-                    area.queue_draw();
-                    glib::Continue(true)
-                } else {
-                    pulsing.set(false);
-                    glib::Continue(false)
-                }
-            });
-        } else if !animate {
-            self.pulsing.set(false);
-        }
-        self.area.queue_draw();
+        self.state.sync(&self.area);
     }
 
     #[cfg(test)]
     pub(crate) fn is_pulsing(&self) -> bool {
-        self.pulsing.get()
+        self.state.tick.borrow().is_some()
     }
-}
-
-/// Honours the desktop's "reduce animation" setting.
-fn animations_enabled() -> bool {
-    gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations())
 }
 
 fn status_detail<'a>(title: &str, detail: &'a str) -> Option<&'a str> {
@@ -261,17 +307,17 @@ impl Shell {
             .hhomogeneous(false)
             .build();
         stack.set_widget_name("sections");
-        // The same tabs twice: icon and label, and icon only for narrow
-        // windows. The squeezer shows the first one that fits, so the tab bar
-        // never needs horizontal scrolling (libadwaita 1.1 has no breakpoints).
+        // The same tabs in three widths. The squeezer shows the first one that
+        // fits, so the tab bar never needs horizontal scrolling (libadwaita
+        // 1.1 has no breakpoints).
         let navigation = adw::Squeezer::builder()
             .homogeneous(false)
-            .xalign(0.0)
             .transition_type(adw::SqueezerTransitionType::None)
             .build();
         navigation.set_widget_name("navigation");
-        navigation.add(&navigation_bar(&stack, texts, true));
-        navigation.add(&navigation_bar(&stack, texts, false));
+        for style in [TabStyle::Wide, TabStyle::Stacked, TabStyle::Icons] {
+            navigation.add(&navigation_bar(&stack, texts, style));
+        }
         root.append(&navigation);
         root.append(&stack);
         Self {
@@ -308,6 +354,15 @@ impl Shell {
             .build();
         self.stack.add_named(&scroll, Some(section.name()));
     }
+    /// Every section in tab order, for keyboard shortcuts.
+    pub const SECTIONS: [Section; 5] = [
+        Section::Overview,
+        Section::Rules,
+        Section::Applications,
+        Section::Connections,
+        Section::Events,
+    ];
+
     pub fn select(&self, section: Section) {
         self.stack.set_visible_child_name(section.name());
     }

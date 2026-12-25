@@ -1,6 +1,6 @@
 use crate::backend::{AppliedKernelState, RuntimeStatus};
-use crate::domain::Profile;
-use crate::health::HealthReport;
+use crate::domain::{HealthState, Profile};
+use crate::health::{Diagnostic, HealthReport};
 use crate::ipc::{DaemonStatus, IpcError};
 
 #[derive(Debug, Clone)]
@@ -11,6 +11,7 @@ pub struct DaemonState {
     pub generation: u64,
     pub event_sequence: u64,
     pub health: HealthReport,
+    pub(crate) dns_warning: Option<Diagnostic>,
     pub last_error: Option<IpcError>,
     pub primary: RuntimeStatus,
 }
@@ -24,16 +25,27 @@ impl DaemonState {
             generation: 0,
             event_sequence: 0,
             health: HealthReport::inactive(),
+            dns_warning: None,
             last_error: None,
             primary: RuntimeStatus::default(),
         }
+    }
+
+    pub(crate) fn with_dns_warning(&self, mut health: HealthReport) -> HealthReport {
+        if let Some(warning) = &self.dns_warning {
+            if health.state == HealthState::Healthy {
+                health.state = HealthState::Degraded;
+            }
+            health.diagnostics.push(warning.clone());
+        }
+        health
     }
 
     pub fn status(&self) -> DaemonStatus {
         DaemonStatus {
             generation: self.generation,
             event_sequence: self.event_sequence,
-            health: self.health.clone(),
+            health: self.with_dns_warning(self.health.clone()),
             desired_profile_id: self.desired.as_ref().map(|profile| profile.id.clone()),
             applied_profile_id: self
                 .applied

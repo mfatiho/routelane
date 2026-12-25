@@ -137,6 +137,7 @@ impl PrivilegedHelperClient for Helper {
             snapshot.with_nft_ownership(plan.generation, plan.content_hash())
         });
         Ok(InspectResponse {
+            applied_profile_hash: None,
             generation: state.plan.as_ref().map(|p| p.generation),
             plan_hash: state.plan.as_ref().map(KernelPlan::content_hash),
             applied_plan: state.plan.clone(),
@@ -279,7 +280,7 @@ async fn apply_and_deactivate_are_recorded() {
     f.helper.0.lock().unwrap().fail = true;
     f.daemon.apply_profile(p).await.unwrap_err();
     assert!(
-        matches!(&f.usage.events(EventCategory::Problems)[0].kind, EventKind::ApplyFailed { code, message, rolled_back: true } if code == "DAEMON_HELPER_FAILED" && message == "activation failed")
+        matches!(&f.usage.events(EventCategory::Problems)[0].kind, EventKind::ApplyFailed { code, message, rolled_back: None } if code == "DAEMON_HELPER_FAILED" && message == "activation failed")
     );
     f.daemon.deactivate().await.unwrap();
     assert_eq!(
@@ -389,7 +390,7 @@ async fn rollback_failure_is_recorded_as_not_rolled_back() {
     assert!(matches!(
         &f.usage.events(EventCategory::Problems)[0].kind,
         EventKind::ApplyFailed {
-            rolled_back: false,
+            rolled_back: Some(false),
             ..
         }
     ));

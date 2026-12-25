@@ -247,20 +247,20 @@ async fn invalid_quota_is_rejected_without_saving() {
     assert!(!f.settings.exists());
 }
 #[tokio::test]
-async fn protocol3_client_gets_an_actionable_mismatch() {
+async fn protocol4_client_gets_an_actionable_mismatch() {
     let f = fixture();
     let before = f.daemon.state().await;
     let response = f
         .daemon
         .handle(DaemonEnvelope {
-            protocol_version: 3,
+            protocol_version: 4,
             request_id: "old".into(),
             request: DaemonRequest::ApplyProfile(f.daemon.state().await.desired.unwrap()),
         })
         .await;
     let error = response.error.unwrap();
     assert_eq!(error.code, "IPC_UNSUPPORTED_PROTOCOL_VERSION");
-    assert!(error.message.contains("4"));
+    assert!(error.message.contains("expected 5"));
     assert!(error.message.contains("matching"));
     let after = f.daemon.state().await;
     assert_eq!(

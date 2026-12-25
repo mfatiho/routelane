@@ -36,20 +36,21 @@ impl Form {
             .build();
         feedback.add_css_class("error");
         feedback.set_widget_name("form-feedback");
-        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        buttons.set_halign(gtk::Align::End);
-        buttons.set_margin_start(24);
-        buttons.set_margin_end(24);
-        buttons.set_margin_top(12);
-        buttons.set_margin_bottom(24);
+        // GNOME form pattern: the title names what is edited, with Cancel and
+        // Save on either side, always in view.
+        let header = adw::HeaderBar::builder()
+            .show_start_title_buttons(false)
+            .show_end_title_buttons(false)
+            .title_widget(&adw::WindowTitle::new(title, ""))
+            .build();
         let cancel = gtk::Button::with_label(texts.cancel);
         let submit = gtk::Button::with_label(texts.ux.save);
         submit.add_css_class("suggested-action");
-        buttons.append(&cancel);
-        buttons.append(&submit);
+        header.pack_start(&cancel);
+        header.pack_end(&submit);
         body.append(&fields);
-        // Fields scroll when the window is short; the form error, Cancel and
-        // Save stay pinned below them so they are never pushed out of view.
+        // Fields scroll when the window is short; the form error stays pinned
+        // below them so it is never pushed out of view.
         feedback.set_margin_start(24);
         feedback.set_margin_end(24);
         let scroll = gtk::ScrolledWindow::builder()
@@ -65,11 +66,12 @@ impl Form {
         probe.add_css_class("error");
         let feedback_slot = gtk::Box::new(gtk::Orientation::Vertical, 0);
         feedback_slot.set_size_request(-1, probe.measure(gtk::Orientation::Vertical, -1).1);
+        feedback_slot.set_margin_bottom(12);
         feedback_slot.append(&feedback);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&header);
         content.append(&scroll);
         content.append(&feedback_slot);
-        content.append(&buttons);
         dialog.set_content(Some(&content));
         dialog.set_default_widget(Some(&submit));
         let close = dialog.downgrade();
@@ -108,18 +110,54 @@ impl Form {
             submitting: Rc::new(Cell::new(false)),
         }
     }
+    /// A caption and its control, kept close so each pair reads as one field.
     pub fn field(&self, label: &str, widget: &impl IsA<gtk::Widget>) {
+        let group = gtk::Box::new(gtk::Orientation::Vertical, 6);
         let caption = gtk::Label::builder()
             .label(label)
             .xalign(0.0)
             .wrap(true)
             .build();
+        caption.add_css_class("heading");
         caption.set_mnemonic_widget(Some(widget));
         widget.upcast_ref::<gtk::Widget>().update_relation(&[
             gtk::accessible::Relation::LabelledBy(&[caption.upcast_ref()]),
         ]);
-        self.fields.append(&caption);
-        self.fields.append(widget);
+        group.append(&caption);
+        group.append(widget);
+        self.fields.append(&group);
+    }
+
+    /// An on/off setting: the text and its switch share one line.
+    pub fn switch(&self, label: &str, switch: &gtk::Switch) {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        let caption = gtk::Label::builder()
+            .label(label)
+            .xalign(0.0)
+            .hexpand(true)
+            .wrap(true)
+            .build();
+        caption.add_css_class("heading");
+        caption.set_mnemonic_widget(Some(switch));
+        switch.set_valign(gtk::Align::Center);
+        switch.update_relation(&[gtk::accessible::Relation::LabelledBy(&[
+            caption.upcast_ref()
+        ])]);
+        row.append(&caption);
+        row.append(switch);
+        self.fields.append(&row);
+    }
+
+    /// Explains consequences without competing with the fields.
+    pub fn note(&self, text: &str) {
+        let note = gtk::Label::builder()
+            .label(text)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .xalign(0.0)
+            .build();
+        note.add_css_class("dim-label");
+        self.fields.append(&note);
     }
     pub fn begin_submit(&self) -> bool {
         if !self.dialog.is_visible() || !self.submit.is_sensitive() || self.submitting.replace(true)
@@ -148,6 +186,32 @@ impl Form {
     }
 }
 
+/// A list whose first line asks for a choice: an empty GtkDropDown would show
+/// an untranslated "(None)".
+pub fn choice_model(prompt: &str, choices: &[&str]) -> gtk::StringList {
+    let model = gtk::StringList::new(&[prompt]);
+    for choice in choices {
+        model.append(choice);
+    }
+    model
+}
+
+/// The entry for the choice at `index`; the prompt when nothing is chosen.
+pub fn choice_entry(index: Option<usize>) -> u32 {
+    index.map_or(0, |index| index as u32 + 1)
+}
+
+/// The chosen index, or `None` while the prompt is showing.
+pub fn chosen(dropdown: &gtk::DropDown) -> Option<usize> {
+    choice_index(dropdown.selected())
+}
+
+fn choice_index(entry: u32) -> Option<usize> {
+    (entry != gtk::INVALID_LIST_POSITION)
+        .then(|| (entry as usize).checked_sub(1))
+        .flatten()
+}
+
 pub type MenuAction = (&'static str, bool, Rc<dyn Fn()>);
 
 pub fn action_menu(texts: Texts, actions: Vec<MenuAction>) -> gtk::MenuButton {
@@ -155,6 +219,7 @@ pub fn action_menu(texts: Texts, actions: Vec<MenuAction>) -> gtk::MenuButton {
         .icon_name("view-more-symbolic")
         .tooltip_text(texts.ux.more)
         .valign(gtk::Align::Center)
+        .has_frame(false)
         .build();
     let popover = gtk::Popover::new();
     menu.update_property(&[gtk::accessible::Property::Label(texts.ux.more)]);
@@ -199,5 +264,20 @@ pub fn wrap_button(button: &gtk::Button) {
         label.set_wrap(true);
         label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         label.set_max_width_chars(24);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_prompt_is_never_taken_for_a_choice() {
+        assert_eq!(choice_entry(None), 0);
+        assert_eq!(choice_index(0), None);
+        assert_eq!(choice_index(gtk::INVALID_LIST_POSITION), None);
+        for index in 0..3 {
+            assert_eq!(choice_index(choice_entry(Some(index))), Some(index));
+        }
     }
 }

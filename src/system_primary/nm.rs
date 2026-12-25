@@ -30,6 +30,31 @@ fn bus_error(e: impl std::fmt::Display) -> Error {
     Error::new(kind, detail)
 }
 
+fn write_error(error: zbus::Error) -> WriteFailure {
+    // Only named, definitive refusals prove the method did not write. A bus
+    // NoReply, transport failure or unknown error may hide a successful write.
+    let name = match &error {
+        zbus::Error::MethodError(name, ..) => name.as_str(),
+        _ => "",
+    };
+    let kind = match name {
+        "org.freedesktop.DBus.Error.AccessDenied"
+        | "org.freedesktop.DBus.Error.AuthFailed"
+        | "org.freedesktop.DBus.Error.InteractiveAuthorizationRequired"
+        | "org.freedesktop.NetworkManager.PermissionDenied"
+        | "org.freedesktop.NetworkManager.Settings.PermissionDenied"
+        | "org.freedesktop.NetworkManager.Device.NotAuthorized" => ErrorKind::Authorization,
+        "org.freedesktop.NetworkManager.Settings.VersionIdMismatch"
+        | "org.freedesktop.NetworkManager.Device.VersionIdMismatch" => ErrorKind::Stale,
+        "org.freedesktop.DBus.Error.InvalidArgs"
+        | "org.freedesktop.DBus.Error.UnknownMethod"
+        | "org.freedesktop.NetworkManager.Settings.InvalidArguments"
+        | "org.freedesktop.NetworkManager.Device.InvalidArgument" => ErrorKind::Conflict,
+        _ => return WriteFailure::Ambiguous(Error::new(ErrorKind::Incomplete, error.to_string())),
+    };
+    WriteFailure::Rejected(Error::new(kind, error.to_string()))
+}
+
 fn text(settings: &Settings, section: &str, key: &str) -> Option<String> {
     settings
         .get(section)?
@@ -295,36 +320,42 @@ impl Backend for NetworkManager {
         })
     }
 
-    async fn update(&mut self, expected: &Snapshot, metric: Option<i64>) -> Result<()> {
+    async fn update(
+        &mut self,
+        expected: &Snapshot,
+        metric: Option<i64>,
+        before_dispatch: BeforeDispatch<'_>,
+    ) -> WriteResult {
         let now = self.snapshot(&expected.identity.interface).await?;
         if approve(&now)? != approve(expected)? {
-            return Err(Error::new(
-                ErrorKind::Stale,
-                "connection changed before save",
-            ));
+            return Err(Error::new(ErrorKind::Stale, "connection changed before save").into());
         }
         self.update_profile(
             &expected.profile_path,
             &expected.saved,
             expected.saved_version,
             metric,
+            before_dispatch,
         )
         .await
     }
 
-    async fn reapply(&mut self, expected: &Snapshot, metric: Option<i64>) -> Result<()> {
+    async fn reapply(
+        &mut self,
+        expected: &Snapshot,
+        metric: Option<i64>,
+        before_dispatch: BeforeDispatch<'_>,
+    ) -> WriteResult {
         let now = self.snapshot(&expected.identity.interface).await?;
         if approve(&now)? != approve(expected)? {
-            return Err(Error::new(
-                ErrorKind::Stale,
-                "connection changed before reapply",
-            ));
+            return Err(Error::new(ErrorKind::Stale, "connection changed before reapply").into());
         }
         self.reapply_device(
             &expected.device_path,
             &expected.applied,
             expected.applied_version,
             metric,
+            before_dispatch,
         )
         .await
     }
@@ -337,20 +368,23 @@ impl NetworkManager {
         original: &Settings,
         version: u64,
         metric: Option<i64>,
-    ) -> Result<()> {
+        before_dispatch: BeforeDispatch<'_>,
+    ) -> WriteResult {
         let settings = patch_metric(original.clone(), metric)?;
         let args = BTreeMap::from([("version-id", OwnedValue::from(version))]);
-        let result: Option<BTreeMap<String, OwnedValue>> = self
-            .proxy(path, PROFILE)
-            .await?
+        let proxy = self.proxy(path, PROFILE).await?;
+        before_dispatch()?;
+        let result: Option<BTreeMap<String, OwnedValue>> = proxy
             .call_with_flags(
                 "Update2",
                 MethodFlags::AllowInteractiveAuth.into(),
                 &(settings, 1u32, args),
             )
             .await
-            .map_err(bus_error)?;
-        result.ok_or_else(|| Error::new(ErrorKind::Incomplete, "save reply missing"))?;
+            .map_err(write_error)?;
+        result.ok_or_else(|| {
+            WriteFailure::Ambiguous(Error::new(ErrorKind::Incomplete, "save reply missing"))
+        })?;
         Ok(())
     }
     async fn reapply_device(
@@ -359,19 +393,22 @@ impl NetworkManager {
         original: &Settings,
         version: u64,
         metric: Option<i64>,
-    ) -> Result<()> {
+        before_dispatch: BeforeDispatch<'_>,
+    ) -> WriteResult {
         let settings = patch_metric(original.clone(), metric)?;
-        let result: Option<()> = self
-            .proxy(path, DEVICE)
-            .await?
+        let proxy = self.proxy(path, DEVICE).await?;
+        before_dispatch()?;
+        let result: Option<()> = proxy
             .call_with_flags(
                 "Reapply",
                 MethodFlags::AllowInteractiveAuth.into(),
                 &(settings, version, 1u32),
             )
             .await
-            .map_err(bus_error)?;
-        result.ok_or_else(|| Error::new(ErrorKind::Incomplete, "reapply reply missing"))?;
+            .map_err(write_error)?;
+        result.ok_or_else(|| {
+            WriteFailure::Ambiguous(Error::new(ErrorKind::Incomplete, "reapply reply missing"))
+        })?;
         Ok(())
     }
 }
@@ -379,6 +416,25 @@ impl NetworkManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_reply_is_uncertain_even_if_the_detail_mentions_permission() {
+        let call = zbus::Message::method_call(ROOT, "Update2")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let reply = zbus::Message::error(&call.header(), "org.freedesktop.DBus.Error.NoReply")
+            .unwrap()
+            .build(&"Permission check timed out")
+            .unwrap();
+        assert!(matches!(
+            write_error(zbus::Error::from(reply)),
+            WriteFailure::Ambiguous(Error {
+                kind: ErrorKind::Incomplete,
+                ..
+            })
+        ));
+    }
     #[test]
     fn ignores_host_routes_and_down_defaults_when_comparing_main_exits() {
         assert_eq!(default_metrics("Iface Destination Gateway Flags RefCnt Use Metric Mask\nusb0 00000000 0100A8C0 0003 0 0 113 00000000\neth0 00000000 0110970A 0003 0 0 114 00000000\nlab0 00C9410A 00000000 0001 0 0 0 00FFFFFF\nold0 00000000 00000000 0000 0 0 0 00000000\n").unwrap(), vec![("eth0".into(), 114), ("usb0".into(), 113)]);
@@ -548,11 +604,11 @@ mod tests {
             .unwrap();
         let settings = ordinary_settings();
         client
-            .update_profile(profile, &settings, 42, Some(50))
+            .update_profile(profile, &settings, 42, Some(50), Box::new(|| Ok(())))
             .await
             .unwrap();
         client
-            .reapply_device(device, &settings, 9, Some(50))
+            .reapply_device(device, &settings, 9, Some(50), Box::new(|| Ok(())))
             .await
             .unwrap();
         let before = writes.lock().unwrap().saved.clone().unwrap();
@@ -561,10 +617,12 @@ mod tests {
             writes.lock().unwrap().applied.as_ref().unwrap()["ipv6"],
             settings["ipv6"]
         );
-        assert!(client
-            .update_profile(profile, &settings, 41, Some(20))
-            .await
-            .is_err());
+        assert!(matches!(
+            client
+                .update_profile(profile, &settings, 41, Some(20), Box::new(|| Ok(())))
+                .await,
+            Err(WriteFailure::Rejected(_))
+        ));
         assert_eq!(
             writes.lock().unwrap().saved.as_ref().unwrap(),
             &before,

@@ -1,6 +1,6 @@
 use crate::ui::{
     desktop_catalog::{load_catalog, DesktopCatalog},
-    form::Form,
+    form::{choice_entry, choice_model, chosen, Form},
     i18n::Texts,
 };
 use gtk4::{self as gtk, prelude::*};
@@ -77,7 +77,7 @@ fn open_application_editor_with_loader(
     let form = Form::new(
         parent,
         if editing.is_some() {
-            texts.ux.edit
+            texts.ux.edit_application
         } else {
             texts.add_application
         },
@@ -91,16 +91,22 @@ fn open_application_editor_with_loader(
     let programs = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::Single)
         .build();
+    let loading = gtk::Label::new(Some(texts.ux.loading_apps));
+    loading.add_css_class("dim-label");
+    loading.set_margin_top(24);
+    loading.set_margin_bottom(24);
+    programs.set_placeholder(Some(&loading));
     programs.set_widget_name("program-list");
     let scroll = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .min_content_height(160)
         .max_content_height(240)
         .propagate_natural_height(true)
+        .has_frame(true)
         .child(&programs)
         .build();
     let selection_label = gtk::Label::builder()
-        .label(texts.ux.loading_apps)
+        .label(texts.ux.choose_program)
         .xalign(0.0)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
@@ -111,20 +117,15 @@ fn open_application_editor_with_loader(
         .iter()
         .map(|lane| lane.name.as_str())
         .collect::<Vec<_>>();
-    let connection = gtk::DropDown::from_strings(&names);
-    connection.set_widget_name("program-connection");
-    connection.set_selected(
-        original
-            .as_ref()
-            .and_then(|rule| match &rule.action {
-                RuleAction::Route(id) => lanes
-                    .iter()
-                    .position(|lane| &lane.id == id)
-                    .map(|i| i as u32),
-                _ => None,
-            })
-            .unwrap_or(gtk::INVALID_LIST_POSITION),
+    let connection = gtk::DropDown::new(
+        Some(&choice_model(texts.ux.choose_connection, &names)),
+        None::<&gtk::Expression>,
     );
+    connection.set_widget_name("program-connection");
+    connection.set_selected(choice_entry(crate::ui::rule_editor::default_lane(
+        original.as_ref().map(|rule| &rule.action),
+        &lanes,
+    )));
     form.field(texts.ux.program, &search);
     form.fields.append(&scroll);
     form.fields.append(&selection_label);
@@ -141,14 +142,7 @@ fn open_application_editor_with_loader(
     } else {
         form.field(texts.ux.connection, &connection);
     }
-    form.fields.append(
-        &gtk::Label::builder()
-            .label(texts.ux.scope_warning)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .xalign(0.0)
-            .build(),
-    );
+    form.note(texts.ux.scope_warning);
     let catalog = Rc::new(RefCell::new(DesktopCatalog::default()));
     let selector_choice = selected.clone();
     let choice_catalog = catalog.clone();
@@ -221,10 +215,11 @@ fn open_application_editor_with_loader(
             Ok(catalog) => {
                 *choices.borrow_mut() = catalog;
                 selection_label.set_label(if choices.borrow().choices().is_empty() {
-                    texts.ux.no_apps
+                    texts.ux.no_programs
                 } else {
-                    texts.ux.program
+                    texts.ux.choose_program
                 });
+                loading.set_label(texts.ux.no_programs);
                 let loaded = choices.borrow().choices().to_vec();
                 for choice in &loaded {
                     let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -271,6 +266,7 @@ fn open_application_editor_with_loader(
             Err(error) => {
                 log::warn!("desktop catalog: {error}");
                 selection_label.set_label(texts.ux.catalog_failed);
+                loading.set_label(texts.ux.catalog_failed);
             }
         }
     }));
@@ -281,14 +277,14 @@ fn open_application_editor_with_loader(
             return;
         }
         let Some(selector) = selected.borrow().clone() else {
-            submit_form.error(texts.ux.program, &search);
+            submit_form.error(texts.ux.choose_program, &search);
             return;
         };
-        let Some(lane) = lanes
-            .get(connection.selected() as usize)
+        let Some(lane) = chosen(&connection)
+            .and_then(|index| lanes.get(index))
             .map(|lane| lane.id.clone())
         else {
-            submit_form.error(texts.ux.missing_interface, &connection);
+            submit_form.error(texts.ux.choose_connection, &connection);
             return;
         };
         let form = submit_form.clone();
@@ -522,7 +518,10 @@ pub(crate) mod tests {
         edit.close();
         drain();
         assert!(
-            list.first_child().is_none(),
+            list.downcast::<gtk::ListBox>()
+                .unwrap()
+                .row_at_index(0)
+                .is_none(),
             "catalog completion after cancellation is ignored"
         );
     }

@@ -93,11 +93,38 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Run after all preflight checks and immediately before sending the request.
+/// Cancellation before this point must not leave an in-flight journal entry.
+pub type BeforeDispatch<'a> = Box<dyn FnOnce() -> Result<()> + Send + 'a>;
+
+#[derive(Debug)]
+pub enum WriteFailure {
+    NotDispatched(Error),
+    Rejected(Error),
+    Ambiguous(Error),
+}
+impl From<Error> for WriteFailure {
+    fn from(error: Error) -> Self {
+        Self::NotDispatched(error)
+    }
+}
+pub type WriteResult = std::result::Result<(), WriteFailure>;
+
 #[async_trait]
 pub trait Backend: Send {
     async fn snapshot(&mut self, interface: &str) -> Result<Snapshot>;
-    async fn update(&mut self, expected: &Snapshot, metric: Option<i64>) -> Result<()>;
-    async fn reapply(&mut self, expected: &Snapshot, metric: Option<i64>) -> Result<()>;
+    async fn update(
+        &mut self,
+        expected: &Snapshot,
+        metric: Option<i64>,
+        before_dispatch: BeforeDispatch<'_>,
+    ) -> WriteResult;
+    async fn reapply(
+        &mut self,
+        expected: &Snapshot,
+        metric: Option<i64>,
+        before_dispatch: BeforeDispatch<'_>,
+    ) -> WriteResult;
 }
 
 pub fn journal_path() -> Result<PathBuf> {
@@ -302,6 +329,13 @@ fn lock(path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
+#[derive(Clone, Copy)]
+enum Step {
+    InitialSave,
+    RestoreSaved,
+    Reapply,
+}
+
 /// An ambiguous call may still have reached the server. Keep its intent on
 /// disk; do not offer Undo against a pre-call snapshot that a late write could
 /// invalidate. A visible target proves the pending field write has taken effect.
@@ -311,36 +345,41 @@ async fn write_step<B: Backend>(
     path: &Path,
     current: &Snapshot,
     metric: Option<i64>,
-    applied: bool,
+    step: Step,
 ) -> Result<()> {
     let uuid = &current.identity.uuid;
     journal
         .records
         .get_mut(uuid)
         .ok_or_else(|| storage("missing priority record"))?
-        .pending = Some(if applied {
+        .pending = Some(if matches!(step, Step::Reapply) {
         PendingWrite::Applied(metric)
     } else {
         PendingWrite::Saved(metric)
     });
-    journal.save(path)?;
-    let result = if applied {
-        backend.reapply(current, metric).await
+    let before_dispatch: BeforeDispatch<'_> = Box::new(|| journal.save(path));
+    let result = if matches!(step, Step::Reapply) {
+        backend.reapply(current, metric, before_dispatch).await
     } else {
-        backend.update(current, metric).await
+        backend.update(current, metric, before_dispatch).await
     };
-    if result
-        .as_ref()
-        .err()
-        .is_none_or(|e| !matches!(e.kind, ErrorKind::Unavailable | ErrorKind::Incomplete))
-    {
+    let result = match result {
+        Err(WriteFailure::NotDispatched(error) | WriteFailure::Ambiguous(error)) => {
+            return Err(error)
+        }
+        Err(WriteFailure::Rejected(error)) => Err(error),
+        Ok(()) => Ok(()),
+    };
+    if result.is_err() && matches!(step, Step::InitialSave) {
+        journal.records.remove(uuid);
+    } else {
         journal
             .records
             .get_mut(uuid)
             .expect("record retained")
             .pending = None;
-        journal.save(path)?;
     }
+    journal.save(path)?;
     result
 }
 
@@ -398,14 +437,13 @@ pub async fn make_primary<B: Backend>(
     journal
         .records
         .insert(approved.identity.uuid.clone(), record.clone());
-    journal.save(path)?; // durable recovery evidence before any D-Bus mutation
     write_step(
         backend,
         &mut journal,
         path,
         &current,
         Some(approved.metric),
-        false,
+        Step::InitialSave,
     )
     .await?;
     let saved = backend.snapshot(&approved.identity.interface).await?;
@@ -426,7 +464,7 @@ pub async fn make_primary<B: Backend>(
         path,
         &saved,
         Some(approved.metric),
-        true,
+        Step::Reapply,
     )
     .await?;
     let after = backend.snapshot(&approved.identity.interface).await?;
@@ -470,7 +508,7 @@ pub async fn restore<B: Backend>(backend: &mut B, path: &Path, approved: &Approv
             path,
             &current,
             record.old_saved,
-            false,
+            Step::RestoreSaved,
         )
         .await?;
     }
@@ -492,7 +530,7 @@ pub async fn restore<B: Backend>(backend: &mut B, path: &Path, approved: &Approv
             path,
             &saved,
             record.old_applied,
-            true,
+            Step::Reapply,
         )
         .await?;
     }

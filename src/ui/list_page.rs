@@ -93,8 +93,12 @@ impl ListViewState {
 #[derive(Clone)]
 pub struct ListPage {
     pub root: gtk::Box,
+    /// The page column; more groups can follow the list.
+    pub body: gtk::Box,
     pub group: adw::PreferencesGroup,
     pub add: gtk::Button,
+    empty_add: gtk::Button,
+    toolbar: gtk::Widget,
     pub search: gtk::SearchEntry,
     pub feedback: gtk::Label,
     empty: adw::StatusPage,
@@ -133,7 +137,14 @@ impl ListPage {
                 }
             }
             target
-                .unwrap_or_else(|| self.add.clone().upcast())
+                .unwrap_or_else(|| {
+                    // The toolbar is hidden once the last item is gone.
+                    if self.toolbar.is_visible() {
+                        self.add.clone().upcast()
+                    } else {
+                        self.empty_add.clone().upcast()
+                    }
+                })
                 .grab_focus();
         }
         if let Some(scroll) = list_scroll(self.root.upcast_ref()) {
@@ -154,37 +165,70 @@ impl ListPage {
     pub fn new(texts: Texts, section: Section) -> Self {
         let fixed = Self::has_fixed_header(section);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        root.set_margin_top(12);
-        root.set_margin_start(12);
-        root.set_margin_end(12);
-        if !fixed {
-            root.set_margin_bottom(24);
-        }
-        let add = gtk::Button::with_label(match section {
+        let add_label = match section {
             Section::Applications => texts.add_application,
             Section::Connections => texts.ux.add_connection,
-            Section::Events => texts.ux.events,
             _ => texts.add_rule,
-        });
-        add.set_visible(section != Section::Events);
-        add.set_halign(gtk::Align::Start);
+        };
+        let add = gtk::Button::with_label(add_label);
         crate::ui::form::wrap_button(&add);
-        add.add_css_class("suggested-action");
+        // Enabling routing is the one highlighted action in the window.
+        add.set_valign(gtk::Align::Center);
+        // An empty section shows its next step in the middle of the page.
+        let empty_add = gtk::Button::with_label(add_label);
+        empty_add.set_widget_name(&format!("{}-empty-add", section.name()));
+        empty_add.set_halign(gtk::Align::Center);
+        empty_add.add_css_class("pill");
+        empty_add.add_css_class("suggested-action");
+        let forward = add.clone();
+        empty_add.connect_clicked(move |_| forward.emit_clicked());
+        add.bind_property("sensitive", &empty_add, "sensitive")
+            .flags(glib::BindingFlags::SYNC_CREATE)
+            .build();
         let search = gtk::SearchEntry::builder()
             .placeholder_text(texts.ux.search)
             .hexpand(true)
             .build();
         search.set_widget_name(&format!("{}-search", section.name()));
         search.set_visible(matches!(section, Section::Rules | Section::Applications));
-        root.append(&add);
-        root.append(&search);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        if fixed {
+            line.append(&search);
+        } else {
+            let title = gtk::Label::builder()
+                .label(texts.ux.connections)
+                .xalign(0.0)
+                .hexpand(true)
+                .build();
+            title.add_css_class("heading");
+            line.append(&title);
+        }
+        line.append(&add);
+        let head = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        head.set_widget_name(&format!("{}-toolbar", section.name()));
+        head.append(&line);
+        let hint = match section {
+            Section::Rules => Some(texts.ux.rules_hint),
+            Section::Applications => Some(texts.ux.applications_hint),
+            _ => None,
+        };
+        if let Some(hint) = hint {
+            let hint = gtk::Label::builder()
+                .label(hint)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .build();
+            hint.add_css_class("dim-label");
+            hint.add_css_class("caption");
+            head.append(&hint);
+        }
         let feedback = gtk::Label::builder()
             .wrap(true)
             .xalign(0.0)
             .visible(false)
             .build();
         feedback.add_css_class("error");
-        root.append(&feedback);
         let empty = adw::StatusPage::new();
         empty.set_widget_name(&format!("{}-empty-status", section.name()));
         if !fixed {
@@ -193,28 +237,47 @@ impl ListPage {
             empty.add_css_class("compact");
             empty.set_size_request(-1, 240);
         }
+        empty.set_child(Some(&empty_add));
         let group = adw::PreferencesGroup::new();
+        let body = gtk::Box::new(gtk::Orientation::Vertical, if fixed { 12 } else { 18 });
+        body.set_margin_start(12);
+        body.set_margin_end(12);
+        body.set_margin_bottom(24);
         if fixed {
-            let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
-            body.set_margin_bottom(24);
+            let top = gtk::Box::new(gtk::Orientation::Vertical, 12);
+            top.set_margin_top(12);
+            top.set_margin_start(12);
+            top.set_margin_end(12);
+            top.append(&head);
+            top.append(&feedback);
+            root.append(&crate::ui::style::content_clamp(&top));
+            // Room for the card shadow, which the scroller would cut off.
+            body.set_margin_top(2);
             body.append(&empty);
             body.append(&group);
             let scroll = gtk::ScrolledWindow::builder()
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .vscrollbar_policy(gtk::PolicyType::Automatic)
                 .vexpand(true)
-                .child(&body)
+                .child(&crate::ui::style::content_clamp(&body))
                 .build();
             scroll.set_widget_name("list-scroll");
             root.append(&scroll);
         } else {
-            root.append(&empty);
-            root.append(&group);
+            body.set_margin_top(12);
+            body.append(&head);
+            body.append(&feedback);
+            body.append(&empty);
+            body.append(&group);
+            root.append(&crate::ui::style::content_clamp(&body));
         }
         Self {
             root,
+            body,
             group,
             add,
+            empty_add,
+            toolbar: head.upcast(),
             search,
             feedback,
             empty,
@@ -224,6 +287,9 @@ impl ListPage {
     }
     pub fn set_empty(&self, no_items: bool, no_matches: bool) {
         self.empty.set_visible(no_items || no_matches);
+        // Nothing to search or list yet: only the next step remains.
+        self.toolbar.set_visible(!no_items);
+        self.empty_add.set_visible(no_items);
         let (title, icon, description) =
             empty_state(self.texts, self.section, no_items, no_matches);
         self.empty.set_title(title);

@@ -1,6 +1,55 @@
 # RouteLane — geliştirici devir belgesi
 
-Güncelleme: 11 Kasım 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
+Güncelleme: 24 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
+
+## En son kayıt — durum takibi düzeltmeleri (24 Aralık 2026)
+
+Kullanıcının onayıyla denetimin üç açık bulgusu aynı çalışma ağacında düzeltildi; commit atılmadı. Her biri önce başarısız olan testle yazıldı. IPC, helper protokolü ve günlük şeması değişmedi.
+
+- **Geri alınan uygulama:** Daemon, helper'ın geri yüklediği politikayı (yeni nesil numarasıyla) hemen benimser. Etkin profil bilgisi kaybolmaz, yeniden deneme `stale expected generation` ile reddedilmez; hata mesajı görünür kalır.
+- **Başarısız temizlik:** Helper çalışma zamanı yetkisini sahiplik kanıtı ve günlük yazımından sonra, ilk kaynak değişikliğinden önce geri çeker (`revoke_runtime`). Reddedilen temizlik otomatik geçişi durdurmaz.
+- **Dışarıdan temizlenen helper:** `RuntimeChanged` yalnız “bir şey değişti” sayılır; doğru kaynak, işlem kilidi altında okunan `Inspect`'tir. Nesli 0'a veya daha küçüğe dönen helper benimsenir. Duyuru kaçarsa sonraki `GetStatus` fark eder. Plansız kalan kaynaklar `DAEMON_ORPHANED_RESOURCES` olarak bildirilir ve rehberli kurtarma açılır.
+- **Yerel doğrulama:** 683 test geçti, 4 atlandı; izole GTK ve özel D-Bus NetworkManager testleri, biçim ve iki özellik kümesinde Clippy geçti; root testi yalnız derlendi. Gerçek helper, D-Bus, Polkit ve çekirdek davranışı NOT VERIFIED. Bağımsız inceleme yapılmadı.
+- **Sonraki adım:** Onaylı, tek kullanımlık VM'de: etkinken başka bir istemciyle `Cleanup` çağırıp arayüzün kapalıya döndüğünü; tabloya yabancı kural ekleyip reddedilen kapatmadan sonra yedeğe geçişin sürdüğünü sınayın.
+
+## Önceki kayıt — arayüzün yeniden düzenlenmesi (24 Aralık 2026)
+
+Kullanıcının isteğiyle aynı çalışma ağacında yapıldı; commit atılmadı. Yerel Adwaita görünümü, sabitlenmiş GTK sürümleri, önizleme ve onay akışı korundu. Arka uç, IPC ve yapılandırma şeması değişmedi.
+
+- **Gezinme:** Sade, ortalanmış sekmeler. Dar pencerede simge ve ad, büyük metinde yer kalmazsa yalnız simge. Yeni kısayollar: F5 yeniler, Alt+1…5 bölüm değiştirir.
+- **Formlar:** Başlık çubuğunda ne düzenlendiği, İptal ve Kaydet. Seçim listeleri “(None)” yerine yönlendirme metniyle başlar; tek bağlantı varsa önceden seçilir. Ağ arayüzleri türüyle listelenir (Ethernet, Wi-Fi, mobil, USB, VPN, sanal), `lo` gösterilmez, ad önerilir.
+- **Genel Bakış:** Dikkat gerektirenler en üstte; bağlantı satırında kısa durum ve kayıtlı atamalar.
+- **Bağlantılar:** Satırda kayıtlı rol; ana bağlantı, yedek sırası, otomatik geçiş ve kapsam tek grupta. Sistem önceliği tek satır ve yalnız geçerli işlem.
+- **Kurallar/Uygulamalar:** Arama ve ekleme aynı satırda; satıra tıklamak düzenleyiciyi açar; boş sayfada tek belirgin adım.
+- **Ayrıntı/Olaylar:** Grafikte yalnız günlük payı aşan kısım turuncu, tarihler okunur biçimde; olaylarda tür simgesi.
+- **Metinler:** “Rota/hat/yardımcı/birincil” yerine “bağlantı/ana bağlantı/yedek”. `Direct` kuralları listede artık yanlışlıkla “Normal sistem bağlantısı” değil, “Ana bağlantıyı kullan”.
+- **Ortak stil:** `src/ui/style.rs`.
+- **Yerel doğrulama:** 676 test geçti, 4 atlandı; izole GTK testi açık, koyu ve büyük metin çeşitlerinde, özel D-Bus NetworkManager testi ve biçim denetimi geçti; iki özellik kümesinde Clippy ve root testi derlemesi temiz (root testi çalıştırılmadı).
+- **NOT VERIFIED:** Gerçek masaüstü oturumu, ekran okuyucu, yüksek karşıtlık, Ubuntu 22.04'ün GTK 4.6/libadwaita 1.1 sürümleri. Bağımsız inceleme yapılmadı.
+- **Sonraki adım:** Kullanıcının ekranları gerçek oturumda değerlendirmesi; sonra aşağıdaki kaydın VM adımı.
+
+## Önceki kayıt — denetimin yüksek öncelikli düzeltmeleri (24 Aralık 2026)
+
+Aşağıdaki "Etkin profil ve yönlendirme düzeltmeleri" bölümünün üstüne, aynı çalışma ağacında yapıldı; commit atılmadı. Her madde önce başarısız olan bir regresyon testiyle yazıldı.
+
+- **Uygulama cgroup'ları:** Etkinleştirme, yalnız derlenen plandakileri değil profildeki bütün etkin uygulama kurallarını hazırlar. Yenileme cgroup oluşturmaz; hattı sonradan dönen kural bu yüzden önceden hazır olmalıdır.
+- **`ApplicationBlockConflict`:** Hatların o anki durumundan bağımsız, profil üzerinde denetlenir (`check_application_blocks`): önizlemede (`DAEMON_APPLICATION_BLOCK_CONFLICT`) ve etkinleştirmede. Yenileme bu denetimi yapmaz; etkin bir politika çakışma yüzünden yedeğe geçişi durdurmaz.
+- **Günlük:** Başarısız veya yarıda kalan otomatik geçiş çalışma zamanı kaydını günlükte korur.
+- **Durum okuma:** `runtime_status` ve `degrade_runtime` günlüğü yeniden oynatmaz; kurtarma yalnız bekleme süreli yenilemede veya yetkili çağrıda olur. Yeniden başlayan helper'ın çekirdek kanıtı, önce `Inspect` çağrılsa da atlanmaz (`adopted_unproven`), dolayısıyla `NeedsReauthorization` artık gerçekten oluşabilir.
+- **`UsePrimary`:** Hat olmayan arayüzlerin çekirdekçe oluşturulan IPv4/IPv6 alt ağları da yerel kalır. Başka yazılımın eklediği bağlantı rotaları (ör. VPN'in `0.0.0.0/1` rotası) sayılmaz. Bu ağlar değişince (ör. yeni köprü) `UsePrimary` planı yeniden uygulanır.
+- **Arayüz:** Dosyadaki profil daemon kopyasından farklıysa ilk anlık görüntüde ezilmez. Başka istemcinin değişikliği yalnız profil önceki daemon kopyasıyla aynıysa alınır.
+- **Yerel doğrulama:** 668 test geçti, 4 atlandı; izole GTK ve özel D-Bus NetworkManager testleri geçti; biçim, iki özellik kümesinde Clippy ve root testi derlemesi temiz. Gerçek çekirdek, nft, cgroup ve Polkit davranışı NOT VERIFIED. Bağımsız inceleme yapılmadı.
+- **Açık:** Denetimin orta ve düşük öncelikli bulguları (üçü yukarıdaki kayıtta düzeltildi). Önizleme IPv6 bağlı ağları için uyarı üretmez, çünkü `ip -6` çıktısında `scope` yoktur.
+- **Sonraki adım:** Onaylı, tek kullanımlık VM'de hattı kapalıyken etkinleştirilen uygulama kuralını ve `UsePrimary` ile köprü erişimini sınayın.
+
+## Etkin profil ve yönlendirme düzeltmeleri (24 Aralık 2026)
+
+- **Birlikte yükseltin:** GTK, CLI ve daemon IPC 5 kullanır. Helper çalışma zamanı protokolü 3, yeni yöntem `Helper2.ActivatePreviewed`. Eski helper'a sessiz dönüş yok. Kurulum veya çalışan servis değişikliği yapılmadı.
+- **DNS:** Daemon önizlemedeki adresleri en fazla 120 saniye saklar; yetki sonrasında helper yerel ağ etkisini yeniden doğrular. Etkin alan adlarını daemon her kontrol bitiminden 60 saniye sonra yeniden çözer. Adresler değişirse Genel Bakış → Yeniden uygula. Otomatik yetki genişletme, tarayıcı DoH takibi veya site erişim garantisi yok. Yeniden başlatmada aynı profil kimliği tek başına yeterli değil.
+- **Plan:** Uygulama seçimi hedef yönlendirmesinden önce gelir; etkili açık engeller korunur. Kısmen çakışan sıra belirsizse plan reddedilir. Hat işaretleri aynı çalışma zamanı içinde yeniden kullanılmaz; temizlik bu geçmişi sıfırlar. Süreç grupları yalnız doğrulanan plandan hazırlanır.
+- **İşletim ve arayüz:** NetworkManager yazma niyeti gönderim öncesinde kaydedilir; belirsiz sonuçta delil korunur. Geri alma sonucu yalnız doğrulandıysa gösterilir. RX/TX sıfırlamaları ayrıdır. Olay ve kullanım hataları ayrıldı, eski arayüz verileri gizlenir. Sağlık yerel yönlendirmeyi ifade eder.
+- **Yerel doğrulama:** 658 test geçti, 4 atlandı. Ayrıca izole GTK ve özel D-Bus NetworkManager testleri geçti. Biçim, iki özellik kümesinde Clippy ve root entegrasyon testi derlemesi temiz. Ayrıcalıklı testler çalıştırılmadı.
+- **Açık doğrulama:** Tek kullanımlık, izinli VM'de gerçek Polkit onayı sırasında ağ değişimi, Ethernet/VINN geçişi, yerel ağa erişim ve etkin UDP akışını sınayın. Geçiş koruması yönetilen akışları kısa süreli kesebilir; güvenlik kapsamı gevşetilmedi. Ana makinede test için global nftables/conntrack temizliği yapmayın.
 
 ## En son kayıt — arayüz incelemesinin kalan işleri (12 Kasım 2026)
 

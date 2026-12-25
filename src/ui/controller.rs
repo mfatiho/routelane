@@ -26,6 +26,7 @@ pub struct UiController {
     context: glib::MainContext,
     observers: RefCell<Vec<Rc<dyn Fn()>>>,
     recovery: RefCell<Option<Profile>>,
+    approved: RefCell<Option<RoutingPreview>>,
     retry_used: Cell<bool>,
     recovery_started: Cell<bool>,
     retry_after_refresh: Cell<bool>,
@@ -59,6 +60,7 @@ impl UiController {
             context: glib::MainContext::ref_thread_default(),
             observers: RefCell::new(vec![]),
             recovery: RefCell::new(None),
+            approved: RefCell::new(None),
             retry_used: Cell::new(false),
             recovery_started: Cell::new(false),
             retry_after_refresh: Cell::new(false),
@@ -196,12 +198,14 @@ impl UiController {
         if self.persistence.is_none() {
             return false;
         }
+        let approved = self.session().preview_for(&profile).cloned();
         let result = self
             .session
             .borrow_mut()
             .confirm_activation(config, profile);
         match result {
             Ok(effects) => {
+                *self.approved.borrow_mut() = approved;
                 self.retry_used.set(false);
                 self.recovery_started.set(false);
                 self.recovery.borrow_mut().take();
@@ -461,11 +465,14 @@ impl UiController {
             self.retry_used.set(true);
             let candidate = self.recovery.borrow_mut().take();
             if let Some(profile) = candidate {
-                self.submit_request(
-                    DaemonRequest::ApplyProfile(profile.clone()),
-                    Some(profile),
-                    false,
-                );
+                let request = match self.approved.borrow_mut().take() {
+                    Some(preview) => DaemonRequest::ApplyPreviewed {
+                        profile: profile.clone(),
+                        preview: Box::new(preview),
+                    },
+                    None => DaemonRequest::ApplyProfile(profile.clone()),
+                };
+                self.submit_request(request, Some(profile), false);
             }
         }
         if quota_saved {

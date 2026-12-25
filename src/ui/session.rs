@@ -1,14 +1,14 @@
 use crate::models::{DaemonToUi, UiRequest};
 use routelane::backend::RoutingPreview;
 use routelane::config::{ConfigV4, PersistenceRequest};
-use routelane::domain::{HealthState, Profile, Rule, RuleSource};
+use routelane::domain::{HealthState, Lane, Profile, Rule, RuleSource};
 use routelane::ipc::{
     DaemonEvent, DaemonRequest, DaemonResponse, DaemonResult, DaemonStatus, IpcError,
     IPC_PROTOCOL_VERSION,
 };
 use routelane::usage::{
-    events::{EventCategory, UsageEvent},
-    service::UsageReport,
+    events::UsageEvent,
+    service::{LaneUsage, UsageReport},
 };
 use std::collections::BTreeMap;
 
@@ -99,8 +99,17 @@ pub struct UiSession {
     preview: Option<BoundPreview>,
     usage: Option<UsageReport>,
     usage_error: Option<IpcError>,
-    events: Vec<UsageEvent>,
+    events: EventHistory,
+    event_request: Option<String>,
     usage_requests: BTreeMap<String, DaemonRequest>,
+}
+
+#[derive(Debug)]
+pub enum EventHistory {
+    Loading,
+    Failed,
+    ClearFailed,
+    Ready(Vec<UsageEvent>),
 }
 
 /// A preview approves only the exact draft it was computed for, on the
@@ -132,7 +141,8 @@ impl UiSession {
             preview: None,
             usage: None,
             usage_error: None,
-            events: vec![],
+            events: EventHistory::Loading,
+            event_request: None,
             usage_requests: BTreeMap::new(),
         }
     }
@@ -176,15 +186,19 @@ impl UiSession {
         config: ConfigV4,
         profile: Profile,
     ) -> Result<Vec<UiEffect>, UiGateError> {
-        if self.preview_for(&profile).is_none() {
-            return Err(UiGateError::StalePreview);
-        }
+        let preview = self
+            .preview_for(&profile)
+            .cloned()
+            .ok_or(UiGateError::StalePreview)?;
         let mut request_profile = profile.clone();
         request_profile.enabled = true;
         let effects = self.begin_save(
             config,
             profile,
-            AfterSave::Request(DaemonRequest::ApplyProfile(request_profile)),
+            AfterSave::Request(DaemonRequest::ApplyPreviewed {
+                profile: request_profile,
+                preview: Box::new(preview),
+            }),
         )?;
         self.preview = None;
         Ok(effects)
@@ -195,18 +209,23 @@ impl UiSession {
     }
 
     pub fn usage(&self) -> Option<&UsageReport> {
-        self.usage.as_ref()
-    }
-    pub fn events(&self) -> &[UsageEvent] {
-        &self.events
+        self.usage
+            .as_ref()
+            .filter(|_| self.known && self.usage_error.is_none())
     }
 
-    /// Associates an event reply with the filter that requested it.
-    pub fn pending_event_category(&self, request_id: &str) -> Option<EventCategory> {
-        match self.usage_requests.get(request_id) {
-            Some(DaemonRequest::ListEvents { category }) => Some(*category),
-            _ => None,
-        }
+    pub fn lane_usage(&self, lane: &Lane) -> Option<&LaneUsage> {
+        self.usage()?
+            .lanes
+            .iter()
+            .find(|usage| usage.lane_id == lane.id && usage.interface == lane.interface.as_str())
+    }
+
+    pub fn usage_loading(&self) -> bool {
+        self.known && self.usage_error.is_none() && self.usage.is_none()
+    }
+    pub fn events(&self) -> &EventHistory {
+        &self.events
     }
 
     pub fn snapshot_known(&self) -> bool {
@@ -340,18 +359,45 @@ impl UiSession {
             {
                 return Err(UiGateError::StateUnknown);
             }
-            // Coalesce polling reads while a response is in flight.
+            // A coalesced read can become current again (All → Quota → All).
+            // Only that request may publish a result, including errors.
             if matches!(
                 request,
-                DaemonRequest::GetUsage { .. } | DaemonRequest::ListEvents { .. }
-            ) && self
-                .usage_requests
-                .values()
-                .any(|pending| pending == &request)
+                DaemonRequest::ListEvents { .. } | DaemonRequest::ClearEvents
+            ) {
+                if self
+                    .usage_requests
+                    .values()
+                    .any(|r| matches!(r, DaemonRequest::ClearEvents))
+                {
+                    return Ok(vec![]);
+                }
+                self.events = EventHistory::Loading;
+                if let Some((id, _)) = self
+                    .usage_requests
+                    .iter()
+                    .find(|(_, pending)| **pending == request)
+                {
+                    self.event_request = Some(id.clone());
+                    return Ok(vec![]);
+                }
+            }
+            // Coalesce polling reads while a response is in flight.
+            if matches!(request, DaemonRequest::GetUsage { .. })
+                && self
+                    .usage_requests
+                    .values()
+                    .any(|pending| pending == &request)
             {
                 return Ok(vec![]);
             }
             let tracked = UiRequest::new(request.clone());
+            if matches!(
+                request,
+                DaemonRequest::ListEvents { .. } | DaemonRequest::ClearEvents
+            ) {
+                self.event_request = Some(tracked.request_id.clone());
+            }
             self.usage_requests
                 .insert(tracked.request_id.clone(), request);
             return Ok(vec![UiEffect::Send(tracked)]);
@@ -374,7 +420,9 @@ impl UiSession {
             return Err(UiGateError::StateUnknown);
         }
         let kind = match &request {
-            DaemonRequest::ApplyProfile(_) => OperationKind::Apply,
+            DaemonRequest::ApplyProfile(_) | DaemonRequest::ApplyPreviewed { .. } => {
+                OperationKind::Apply
+            }
             DaemonRequest::SetRuleEnabled { .. } => OperationKind::SetRuleEnabled,
             DaemonRequest::Deactivate => {
                 if self
@@ -421,7 +469,8 @@ impl UiSession {
             return Err(UiGateError::ReadOnlyConfig);
         }
         let candidate = match &request {
-            DaemonRequest::ApplyProfile(profile) => Some(profile.clone()),
+            DaemonRequest::ApplyProfile(profile)
+            | DaemonRequest::ApplyPreviewed { profile, .. } => Some(profile.clone()),
             _ => submitted_profile,
         };
         let tracked = UiRequest::new(request);
@@ -493,7 +542,9 @@ impl UiSession {
                 self.epoch = epoch;
                 self.usage_requests.clear();
                 self.usage = None;
-                self.events.clear();
+                self.usage_error = None;
+                self.events = EventHistory::Loading;
+                self.event_request = None;
                 self.known = false;
                 self.preview = None;
                 self.accepted_revision = None;
@@ -610,21 +661,11 @@ impl UiSession {
                 request_id,
                 error,
             } if epoch == self.epoch => {
-                if let Some(request) = request_id
+                if let Some(id) = request_id
                     .as_ref()
-                    .and_then(|id| self.usage_requests.remove(id))
+                    .filter(|id| self.usage_requests.contains_key(*id))
                 {
-                    self.usage_error = Some(error.clone());
-                    if matches!(
-                        request,
-                        DaemonRequest::SetQuota { .. } | DaemonRequest::CorrectUsage { .. }
-                    ) {
-                        return vec![UiEffect::QuotaFinished {
-                            request_id: request_id.unwrap(),
-                            result: Err(error),
-                        }];
-                    }
-                    return vec![];
+                    return self.handle_response(DaemonResponse::failure(id, error));
                 }
                 if request_id.as_ref().is_some_and(|id| {
                     self.pending
@@ -636,6 +677,9 @@ impl UiSession {
                 self.known = false;
                 self.preview = None;
                 self.applied_revision = None;
+                self.usage = None;
+                self.events = EventHistory::Failed;
+                self.event_request = None;
                 self.error = Some(error);
                 if self
                     .pending
@@ -671,6 +715,32 @@ impl UiSession {
 
     fn handle_response(&mut self, response: DaemonResponse) -> Vec<UiEffect> {
         if let Some(request) = self.usage_requests.remove(&response.request_id) {
+            if matches!(
+                request,
+                DaemonRequest::ListEvents { .. } | DaemonRequest::ClearEvents
+            ) {
+                if self.event_request.as_ref() != Some(&response.request_id) {
+                    return vec![];
+                }
+                self.event_request = None;
+                let valid =
+                    response.protocol_version == IPC_PROTOCOL_VERSION && response.error.is_none();
+                self.events = match (request, response.result) {
+                    (DaemonRequest::ListEvents { .. }, Some(DaemonResult::Events(events)))
+                        if valid =>
+                    {
+                        EventHistory::Ready(events)
+                    }
+                    (DaemonRequest::ClearEvents, Some(DaemonResult::EventsCleared)) if valid => {
+                        self.usage_requests
+                            .retain(|_, r| !matches!(r, DaemonRequest::ListEvents { .. }));
+                        EventHistory::Ready(vec![])
+                    }
+                    (DaemonRequest::ClearEvents, _) => EventHistory::ClearFailed,
+                    _ => EventHistory::Failed,
+                };
+                return vec![];
+            }
             if matches!(
                 request,
                 DaemonRequest::SetQuota { .. } | DaemonRequest::CorrectUsage { .. }
@@ -710,12 +780,6 @@ impl UiSession {
             match (request, response.result) {
                 (DaemonRequest::GetUsage { .. }, Some(DaemonResult::Usage(report))) => {
                     self.usage = Some(report)
-                }
-                (DaemonRequest::ListEvents { .. }, Some(DaemonResult::Events(events))) => {
-                    self.events = events
-                }
-                (DaemonRequest::ClearEvents, Some(DaemonResult::EventsCleared)) => {
-                    self.events.clear()
                 }
                 _ => {
                     self.usage_error = Some(IpcError::new(
@@ -832,7 +896,7 @@ impl UiSession {
     }
 }
 
-fn same_profile(left: &Profile, right: &Profile) -> bool {
+pub(super) fn same_profile(left: &Profile, right: &Profile) -> bool {
     let mut left = left.clone();
     let mut right = right.clone();
     left.enabled = false;
@@ -849,6 +913,7 @@ mod tests {
     };
     use routelane::health::HealthReport;
     use routelane::ipc::ApplyProfileResult;
+    use routelane::usage::events::EventCategory;
 
     fn profile() -> Profile {
         Profile {
@@ -918,6 +983,62 @@ mod tests {
     }
 
     #[test]
+    fn reused_lane_identity_requires_both_id_and_interface() {
+        let mut s = session(true, false);
+        let mut lane = s.saved_profile.lanes[0].clone();
+        s.usage = Some(UsageReport {
+            lanes: vec![LaneUsage {
+                lane_id: lane.id.clone(),
+                interface: "eth0".into(),
+                available: true,
+                today: Default::default(),
+                quota: None,
+                daily: vec![],
+                rate: None,
+                recent_rates: vec![],
+            }],
+        });
+        lane.interface = "old0".into();
+        assert!(s.lane_usage(&lane).is_none());
+        lane.interface = "eth0".into();
+        assert!(s.lane_usage(&lane).is_some());
+        lane.id = "other".into();
+        assert!(s.lane_usage(&lane).is_none());
+    }
+
+    #[test]
+    fn event_results_never_change_usage_availability() {
+        let mut s = session(true, false);
+        let events = DaemonRequest::ListEvents {
+            category: EventCategory::All,
+        };
+        let poll = sent(s.begin_request(events.clone(), None).unwrap());
+        s.handle_daemon(DaemonToUi::DaemonUnavailable {
+            epoch: 1,
+            request_id: Some(poll.request_id),
+            error: IpcError::new("IPC_TIMEOUT", "event timeout"),
+        });
+        assert!(s.usage_error().is_none());
+        let poll = sent(
+            s.begin_request(DaemonRequest::GetUsage { fast_lane: None }, None)
+                .unwrap(),
+        );
+        s.handle_daemon(DaemonToUi::Response {
+            epoch: 1,
+            response: DaemonResponse::failure(
+                poll.request_id,
+                IpcError::new("DAEMON_USAGE_UNAVAILABLE", "usage unavailable"),
+            ),
+        });
+        let poll = sent(s.begin_request(events, None).unwrap());
+        s.handle_daemon(DaemonToUi::Response {
+            epoch: 1,
+            response: DaemonResponse::success(poll.request_id, DaemonResult::Events(vec![])),
+        });
+        assert_eq!(s.usage_error().unwrap().code, "DAEMON_USAGE_UNAVAILABLE");
+    }
+
+    #[test]
     fn usage_failures_never_replace_routing_errors_or_block_polling() {
         use routelane::usage::events::EventCategory;
         let mut s = session(true, false);
@@ -981,7 +1102,12 @@ mod tests {
             assert!(s.snapshot_known());
             assert_eq!(s.save_state(), before);
             assert!(s.last_error().is_none());
-            assert_eq!(s.usage_error().unwrap().code, "IPC_TIMEOUT");
+            if matches!(request, DaemonRequest::GetUsage { .. }) {
+                assert_eq!(s.usage_error().unwrap().code, "IPC_TIMEOUT");
+            } else {
+                assert!(matches!(s.events(), EventHistory::Failed));
+                assert!(s.usage_error().is_none());
+            }
             let retry = sent(s.begin_request(request, None).unwrap());
             let result = match retry.request {
                 DaemonRequest::GetUsage { .. } => {
@@ -993,7 +1119,11 @@ mod tests {
                 epoch: 0,
                 response: DaemonResponse::success(&retry.request_id, result.clone()),
             });
-            assert!(s.usage_error().is_some(), "old epochs are ignored");
+            if matches!(retry.request, DaemonRequest::GetUsage { .. }) {
+                assert!(s.usage_error().is_some(), "old epochs are ignored");
+            } else {
+                assert!(matches!(s.events(), EventHistory::Loading));
+            }
             s.handle_daemon(DaemonToUi::Response {
                 epoch: 1,
                 response: DaemonResponse::success(retry.request_id, result),
@@ -1051,7 +1181,7 @@ mod tests {
             epoch: 1,
             response: DaemonResponse::success(events.request_id, DaemonResult::Events(vec![])),
         });
-        assert!(s.events().is_empty());
+        assert!(matches!(s.events(), EventHistory::Ready(events) if events.is_empty()));
         assert_eq!(s.operation(), applying);
         assert_eq!(s.save_state(), state);
         assert!(s.is_busy());
@@ -1541,7 +1671,10 @@ mod tests {
                 };
                 for effect in s.handle_persistence(request.generation, Ok(())) {
                     if let UiEffect::Send(UiRequest {
-                        request: DaemonRequest::ApplyProfile(applied),
+                        request:
+                            DaemonRequest::ApplyPreviewed {
+                                profile: applied, ..
+                            },
                         ..
                     }) = effect
                     {

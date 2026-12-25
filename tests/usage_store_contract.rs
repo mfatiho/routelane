@@ -79,22 +79,22 @@ fn deltas_survive_restart_and_never_go_negative() {
     );
     assert_eq!(
         store.record_sample(&lane, date(10), sample(9, 50, 10)),
-        UsageTotals { rx: 50, tx: 10 }
+        UsageTotals { rx: 50, tx: 2 }
     );
     assert_eq!(
         store.record_sample(&lane, date(10), sample(9, 60, 2)),
-        UsageTotals { rx: 60, tx: 2 }
+        UsageTotals { rx: 10, tx: 2 }
     );
     assert_eq!(
         store.day(&lane, date(10)),
-        UsageTotals { rx: 1190, tx: 120 }
+        UsageTotals { rx: 1140, tx: 112 }
     );
     store.record_sample(&lane, date(11), sample(9, 70, 3));
     assert_eq!(
         store.period_measured(&lane, date(1), date(11)),
-        UsageTotals { rx: 1200, tx: 121 }
+        UsageTotals { rx: 1150, tx: 113 }
     );
-    assert_eq!(store.lifetime_bytes(&lane), 1321);
+    assert_eq!(store.lifetime_bytes(&lane), 1263);
     assert_eq!(
         store.day(&LaneId::from("other"), date(10)),
         UsageTotals::default()
@@ -111,6 +111,28 @@ fn deltas_survive_restart_and_never_go_negative() {
     assert_eq!(
         store.record_sample(&lane, date(11), sample(9, 10, 1)),
         UsageTotals { rx: 10, tx: 1 }
+    );
+}
+
+#[test]
+fn zero_counter_reset_persists_the_new_baseline_even_without_traffic() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.json");
+    let lane = LaneId::from("vinn");
+    let (mut store, _) = UsageStore::open(&path, "boot");
+    store.record_sample(&lane, date(10), sample(3, 100, 150));
+    store.save().unwrap();
+    assert_eq!(
+        store.record_sample(&lane, date(10), sample(3, 0, 150)),
+        UsageTotals::default()
+    );
+    assert!(store.is_dirty());
+    store.save().unwrap();
+    let (mut store, note) = UsageStore::open(&path, "boot");
+    assert!(note.is_none());
+    assert_eq!(
+        store.record_sample(&lane, date(10), sample(3, 110, 160)),
+        UsageTotals { rx: 110, tx: 10 }
     );
 }
 

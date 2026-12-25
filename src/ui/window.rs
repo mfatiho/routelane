@@ -30,10 +30,8 @@ use crate::ui::overview::{status_copy, Overview};
 use crate::ui::rule_editor::{
     action_text, move_rule, open_rule_editor, rule_matches_query, target_text,
 };
-use crate::ui::rule_row::{
-    create_compact_rule_row, set_rule_enabled_request, CompactRuleRow, ReorderDirection,
-};
-use crate::ui::session::{AfterSave, SaveState, UiSession};
+use crate::ui::rule_row::{create_compact_rule_row, CompactRuleRow, ReorderDirection};
+use crate::ui::session::{same_profile, AfterSave, SaveState, UiSession};
 use crate::ui::settings::build_general_settings_dialog;
 use crate::ui::shell::{Section, Shell};
 use crate::ui::tray::{spawn_tray, TrayCommand, TrayPresentation, APP_ICON_NAME};
@@ -44,6 +42,8 @@ fn build_shortcuts_window(texts: Texts) -> gtk::ShortcutsWindow {
     let shortcuts = [
         ("&lt;Primary&gt;f", texts.ux.search),
         ("&lt;Primary&gt;n", texts.ux.shortcut_add),
+        ("F5", texts.ux.refresh),
+        ("&lt;Alt&gt;1...5", texts.ux.shortcut_sections),
         ("Escape", texts.ux.shortcut_cancel),
         ("F10", texts.ux.main_menu),
         ("&lt;Primary&gt;comma", texts.ux.preferences),
@@ -142,6 +142,20 @@ fn store_profile(document: &mut ConfigV4, current: Profile) {
     }
 }
 
+/// The daemon keeps only what was last applied, so a saved profile that
+/// differs from it may hold newer edits. Follow another client's change only
+/// when this profile matched the daemon's copy before that change.
+fn follows_daemon(
+    selected: &Profile,
+    previous: Option<&Profile>,
+    current: Option<&Profile>,
+) -> bool {
+    [previous, current]
+        .into_iter()
+        .flatten()
+        .any(|copy| same_profile(selected, copy))
+}
+
 fn reconcile_profiles(
     document: &mut ConfigV4,
     selected: &mut Profile,
@@ -170,6 +184,10 @@ struct WindowUi {
     overview: Overview,
     events_page: EventsPage,
     overview_loaded: Cell<bool>,
+    /// False while the selected profile is only the built-in empty default.
+    loaded_from_file: bool,
+    /// The daemon's last reported copy of the selected profile.
+    daemon_copy: RefCell<Option<Profile>>,
     rules: ListPage,
     applications: ListPage,
     connections: ConnectionsPage,
@@ -225,11 +243,7 @@ impl WindowUi {
         self.shell.primary.emit_clicked();
     }
 
-    fn save_profile(
-        self: &Rc<Self>,
-        candidate: Profile,
-        enabled_change: Option<(RuleId, bool)>,
-    ) -> bool {
+    fn save_profile(self: &Rc<Self>, candidate: Profile) -> bool {
         if self.connections.system_primary.is_busy() {
             return false;
         }
@@ -243,20 +257,13 @@ impl WindowUi {
         let active_here = session
             .confirmed_status()
             .is_some_and(|s| s.applied_profile_id.as_ref() == Some(&candidate.id));
-        let aligned = !session.needs_reapply(&self.profile.borrow());
         drop(session);
-        let follow_up = if active_here {
-            match enabled_change.filter(|_| aligned) {
-                // Disabling a rule only narrows the managed scope.
-                Some((id, false)) => {
-                    AfterSave::Request(set_rule_enabled_request(candidate.id.clone(), id, false))
-                }
-                // Anything else can widen it: preview, disclose, then apply.
-                _ => return self.preview_then_activate(candidate, false),
-            }
-        } else {
-            AfterSave::None
-        };
+        // Even disabling a rule can expose a lower-priority route or
+        // change the resolved addresses of the remaining domain rules.
+        if active_here {
+            return self.preview_then_activate(candidate, false);
+        }
+        let follow_up = AfterSave::None;
         if !self
             .controller
             .save(document.clone(), candidate.clone(), follow_up)
@@ -302,10 +309,16 @@ impl WindowUi {
                 match result {
                     Ok(preview) => ui.confirm_impact(previewed, preview, failover_disclosure),
                     Err(error) => {
-                        let message = if error.code == "DAEMON_PREVIEW_UNAVAILABLE" {
-                            ui.texts.primary.preview_unavailable.to_owned()
-                        } else {
-                            format!("{} ({})", ui.texts.primary.preview_unavailable, error.code)
+                        let message = match error.code.as_str() {
+                            "DAEMON_PREVIEW_UNAVAILABLE" => {
+                                ui.texts.primary.preview_unavailable.to_owned()
+                            }
+                            "DAEMON_APPLICATION_BLOCK_CONFLICT" => {
+                                ui.texts.primary.application_block_conflict.to_owned()
+                            }
+                            code => {
+                                format!("{} ({code})", ui.texts.primary.preview_unavailable)
+                            }
                         };
                         ui.toast.add_toast(&adw::Toast::new(&message));
                         ui.render();
@@ -461,7 +474,7 @@ impl WindowUi {
         } else {
             candidate.rules.push(rule);
         }
-        self.save_profile(candidate, None)
+        self.save_profile(candidate)
     }
 
     fn toggle(self: &Rc<Self>, id: RuleId, enabled: bool) {
@@ -473,7 +486,7 @@ impl WindowUi {
             return;
         }
         rule.enabled = enabled;
-        if !self.save_profile(candidate, Some((id, enabled))) {
+        if !self.save_profile(candidate) {
             self.rendered.borrow_mut().take();
             self.render();
         }
@@ -559,7 +572,7 @@ impl WindowUi {
                     return;
                 }
                 candidate.rules.retain(|rule| rule.id != id);
-                ui.save_profile(candidate, None);
+                ui.save_profile(candidate);
             }),
         );
     }
@@ -570,7 +583,7 @@ impl WindowUi {
         }
         let mut candidate = self.profile.borrow().clone();
         if move_rule(&mut candidate, &id, direction) {
-            self.save_profile(candidate, None);
+            self.save_profile(candidate);
         }
     }
 
@@ -705,6 +718,21 @@ impl WindowUi {
             });
             let actions = self.menu(rule, index, ordered.len());
             let subtitle = action_text(&rule.action, &profile.lanes, self.texts);
+            // The row opens the same editor as its menu.
+            let edit = {
+                let weak = Rc::downgrade(self);
+                let id = rule.id.clone();
+                let app = matches!(rule.source, RuleSource::Application(_));
+                move |_: &adw::ActionRow| {
+                    if let Some(ui) = weak.upgrade() {
+                        if app {
+                            ui.open_application(Some(id.clone()));
+                        } else {
+                            ui.open_rule(Some(id.clone()));
+                        }
+                    }
+                }
+            };
             match &rule.source {
                 RuleSource::Any => {
                     let row = create_compact_rule_row(
@@ -715,6 +743,10 @@ impl WindowUi {
                         on_toggle,
                         actions,
                     );
+                    row.row
+                        .add_prefix(&crate::ui::rule_row::action_icon(&rule.action));
+                    row.row.set_activatable(true);
+                    row.row.connect_activated(edit);
                     self.rules.group.add(&row.row);
                     self.rule_rows.borrow_mut().insert(rule.id.clone(), row);
                 }
@@ -755,6 +787,8 @@ impl WindowUi {
                             ),
                         ));
                     }
+                    row.row.set_activatable(true);
+                    row.row.connect_activated(edit);
                     self.applications.group.add(&row.row);
                     self.app_rows.borrow_mut().insert(rule.id.clone(), row);
                 }
@@ -987,28 +1021,29 @@ impl WindowUi {
 
     fn receive(self: &Rc<Self>, message: DaemonToUi) {
         let snapshot = matches!(message, DaemonToUi::Snapshot { .. });
-        let event_category = match &message {
-            DaemonToUi::Response { epoch, response }
-                if *epoch == self.controller.session().connection_epoch()
-                    && matches!(response.result, Some(DaemonResult::Events(_))) =>
-            {
-                self.controller
-                    .session()
-                    .pending_event_category(&response.request_id)
-            }
-            _ => None,
-        };
         self.controller.receive(message);
-        if event_category.is_some_and(|category| category != self.events_page.category()) {
-            // A coalesced newer read may already have finished before this older
-            // filter reply. Reissue the selected filter to restore its results.
-            self.controller.refresh_events(self.events_page.category());
+        if !self.controller.session().snapshot_known() {
+            self.overview_loaded.set(false);
         }
         if snapshot && self.controller.session().snapshot_known() {
             let session = self.controller.session();
             let canonical = session.daemon_profiles().to_vec();
-            let replace_selected = session.save_state() == SaveState::Clean && !session.is_busy();
+            let idle = session.save_state() == SaveState::Clean && !session.is_busy();
             drop(session);
+            let daemon_copy = canonical
+                .iter()
+                .find(|profile| profile.id == self.profile.borrow().id)
+                .cloned();
+            let replace_selected = idle
+                && (!self.loaded_from_file
+                    || follows_daemon(
+                        &self.profile.borrow(),
+                        self.daemon_copy.borrow().as_ref(),
+                        daemon_copy.as_ref(),
+                    ));
+            if daemon_copy.is_some() {
+                *self.daemon_copy.borrow_mut() = daemon_copy;
+            }
             reconcile_profiles(
                 &mut self.document.borrow_mut(),
                 &mut self.profile.borrow_mut(),
@@ -1024,6 +1059,13 @@ impl WindowUi {
             self.controller.refresh_usage(None);
             self.controller.refresh_events(self.events_page.category());
         }
+    }
+
+    /// Re-reads status, usage and events; changes nothing.
+    fn refresh(&self) {
+        self.controller.refresh();
+        self.controller.refresh_usage(None);
+        self.controller.refresh_events(self.events_page.category());
     }
 
     fn open_settings(self: &Rc<Self>) {
@@ -1077,7 +1119,8 @@ fn build_window_with_repository(
         Ok(document) => (document, None),
         Err(error) => (ConfigV4::default(), Some(error.to_string())),
     };
-    if document.profiles.is_empty() {
+    let loaded_from_file = !document.profiles.is_empty();
+    if !loaded_from_file {
         document.profiles.push(empty_default_profile());
     }
     let language = document.language;
@@ -1101,6 +1144,7 @@ fn build_window_with_repository(
         .default_height(720)
         .build();
     gtk::Window::set_default_icon_name(APP_ICON_NAME);
+    crate::ui::style::install();
     let header = adw::HeaderBar::new();
     let shell = Shell::new(texts);
     header.set_title_widget(Some(&shell.status));
@@ -1140,7 +1184,7 @@ fn build_window_with_repository(
             .program_name("RouteLane")
             .version(crate::ui::settings::app_version())
             .comments(texts.ux.about_comment)
-            .license_type(gtk::License::Gpl30)
+            .license_type(gtk::License::Gpl30Only)
             .logo_icon_name(APP_ICON_NAME)
             .website("https://github.com/routelane/routelane")
             .build();
@@ -1160,7 +1204,7 @@ fn build_window_with_repository(
             save_slot
                 .borrow()
                 .upgrade()
-                .is_some_and(|ui| ui.save_profile(candidate, None))
+                .is_some_and(|ui| ui.save_profile(candidate))
         }),
         controller.clone(),
     );
@@ -1188,6 +1232,8 @@ fn build_window_with_repository(
         overview,
         events_page,
         overview_loaded: Cell::new(false),
+        loaded_from_file,
+        daemon_copy: RefCell::new(None),
         rules,
         applications,
         connections,
@@ -1294,11 +1340,39 @@ fn build_window_with_repository(
     let weak = Rc::downgrade(&ui);
     ui.overview.refresh.connect_clicked(move |_| {
         if let Some(ui) = weak.upgrade() {
-            ui.controller.refresh();
-            ui.controller.refresh_usage(None);
-            ui.controller.refresh_events(ui.events_page.category());
+            ui.refresh();
         }
     });
+    let refresh = gtk::gio::SimpleAction::new("refresh", None);
+    let weak = Rc::downgrade(&ui);
+    refresh.connect_activate(move |_, _| {
+        if let Some(ui) = weak.upgrade() {
+            // Same condition as the button: never during an operation.
+            if !ui.controller.session().is_busy() {
+                ui.refresh();
+            }
+        }
+    });
+    window.add_action(&refresh);
+    app.set_accels_for_action("win.refresh", &["F5"]);
+    let go = gtk::gio::SimpleAction::new("section", Some(glib::VariantTy::STRING));
+    let weak = Rc::downgrade(&ui);
+    go.connect_activate(move |_, name| {
+        let name = name.and_then(|name| name.get::<String>());
+        let section = Shell::SECTIONS
+            .into_iter()
+            .find(|section| Some(section.name()) == name.as_deref());
+        if let (Some(ui), Some(section)) = (weak.upgrade(), section) {
+            ui.shell.select(section);
+        }
+    });
+    window.add_action(&go);
+    for (index, section) in Shell::SECTIONS.into_iter().enumerate() {
+        app.set_accels_for_action(
+            &format!("win.section('{}')", section.name()),
+            &[&format!("<Alt>{}", index + 1)],
+        );
+    }
     let weak = Rc::downgrade(&ui);
     ui.overview.set_on_select(Rc::new(move |section| {
         if let Some(ui) = weak.upgrade() {
@@ -1319,13 +1393,17 @@ fn build_window_with_repository(
             return;
         };
         let names = EventNames::from_profile(&ui.profile.borrow());
+        let session = ui.controller.session();
         let next_reset = ui
-            .controller
-            .session()
-            .usage()
-            .and_then(|report| report.lanes.iter().find(|lane| &lane.lane_id == lane_id))
+            .profile
+            .borrow()
+            .lanes
+            .iter()
+            .find(|lane| &lane.id == lane_id)
+            .and_then(|lane| session.lane_usage(lane))
             .and_then(|lane| lane.quota.as_ref())
             .map(|quota| quota.next_reset);
+        drop(session);
         let message = crate::ui::events_page::quota_toast_text(
             lane_id,
             crossing,
@@ -1400,7 +1478,7 @@ fn build_window_with_repository(
                 Rc::new(move |candidate| {
                     save_ui
                         .upgrade()
-                        .is_some_and(|ui| ui.save_profile(candidate, None))
+                        .is_some_and(|ui| ui.save_profile(candidate))
                 }),
             );
         });
@@ -1470,6 +1548,7 @@ fn build_window_with_repository(
         if let Some(ui) = weak.upgrade() {
             match result {
                 Ok(catalog) => {
+                    ui.overview.set_catalog(catalog.clone());
                     *ui.catalog.borrow_mut() = catalog;
                     ui.rendered.borrow_mut().take();
                     ui.render();
@@ -1632,7 +1711,9 @@ pub(crate) mod tests {
         );
         assert_eq!(
             ui.shell.indicator.is_pulsing(),
-            tone == crate::ui::overview::Tone::Good,
+            tone == crate::ui::overview::Tone::Good
+                && indicator.is_mapped()
+                && indicator.settings().is_gtk_enable_animations(),
             "only verified healthy routing pulses"
         );
     }
@@ -1676,6 +1757,9 @@ pub(crate) mod tests {
         for (action, accelerator) in [
             ("win.preferences", "<Primary>comma"),
             ("win.show-help-overlay", "<Primary>question"),
+            ("win.refresh", "F5"),
+            ("win.section('rules')", "<Alt>2"),
+            ("win.section('events')", "<Alt>5"),
         ] {
             let accelerators = app.accels_for_action(action);
             assert_eq!(accelerators.len(), 1);
@@ -1694,7 +1778,7 @@ pub(crate) mod tests {
             Some(crate::ui::settings::app_version())
         );
         assert_eq!(about.comments().as_deref(), Some(texts.ux.about_comment));
-        assert_eq!(about.license_type(), gtk::License::Gpl30);
+        assert_eq!(about.license_type(), gtk::License::Gpl30Only);
         assert_eq!(about.logo_icon_name().as_deref(), Some(APP_ICON_NAME));
         assert_eq!(
             about.website().as_deref(),
@@ -1734,6 +1818,8 @@ pub(crate) mod tests {
             [
                 ("<Primary>f", texts.ux.search),
                 ("<Primary>n", texts.ux.shortcut_add),
+                ("F5", texts.ux.refresh),
+                ("<Alt>1...5", texts.ux.shortcut_sections),
                 ("Escape", texts.ux.shortcut_cancel),
                 ("F10", texts.ux.main_menu),
                 ("<Primary>comma", texts.ux.preferences),
@@ -1972,7 +2058,7 @@ pub(crate) mod tests {
         for (section, label) in [
             ("rules", "Kural ekle"),
             ("applications", "Uygulama ekle"),
-            ("connections", "Bağlantı Ekle"),
+            ("connections", "Bağlantı ekle"),
         ] {
             let nav = find_named(window.upcast_ref(), section)
                 .unwrap()
@@ -1997,12 +2083,24 @@ pub(crate) mod tests {
                 "{section}: the empty state is shown whole, not squeezed ({} px)",
                 empty.height()
             );
-            let button = find_button(&page, label).unwrap();
-            assert_eq!(
-                button.parent().unwrap().first_child().unwrap(),
-                button.clone().upcast::<gtk::Widget>(),
-                "add remains above the list"
+            let button = find_named(&page, &format!("{section}-empty-add"))
+                .expect("an empty section offers its next step")
+                .downcast::<gtk::Button>()
+                .unwrap();
+            assert_eq!(button.label().as_deref(), Some(label));
+            assert!(button.is_mapped() && button.is_ancestor(&empty));
+            assert!(
+                !find_named(&page, &format!("{section}-toolbar"))
+                    .unwrap()
+                    .is_visible(),
+                "{section}: nothing to search or list yet"
             );
+            if section == "connections" {
+                assert!(
+                    !find_named(&page, "primary-selector").unwrap().is_mapped(),
+                    "primary settings need a connection first"
+                );
+            }
             assert!(button.is_sensitive());
             button.emit_clicked();
             drain();
@@ -2016,6 +2114,27 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(dialogs.len(), 1);
             assert!(dialogs[0].is_modal());
+            // Like every GNOME form: the title says what is edited, Cancel and
+            // Save sit beside it.
+            let title = dialogs[0].title().unwrap();
+            for action in [texts.cancel, texts.ux.save] {
+                let button = find_button(dialogs[0].upcast_ref(), action).unwrap();
+                let header = button
+                    .ancestor(adw::HeaderBar::static_type())
+                    .expect("form actions are in the header bar")
+                    .downcast::<adw::HeaderBar>()
+                    .unwrap();
+                assert!(!header.shows_end_title_buttons());
+                assert_eq!(
+                    header
+                        .title_widget()
+                        .unwrap()
+                        .downcast::<adw::WindowTitle>()
+                        .unwrap()
+                        .title(),
+                    title
+                );
+            }
             if section == "rules" {
                 let action = find_named(dialogs[0].upcast_ref(), "rule-action")
                     .unwrap()
@@ -2073,6 +2192,16 @@ pub(crate) mod tests {
                 );
                 assert!(requests.try_recv().is_err());
             } else if section == "connections" {
+                let interface = find_named(dialogs[0].upcast_ref(), "connection-interface")
+                    .unwrap()
+                    .downcast::<gtk::DropDown>()
+                    .unwrap();
+                let shown = interface
+                    .selected_item()
+                    .unwrap()
+                    .downcast::<gtk::StringObject>()
+                    .unwrap();
+                assert_eq!(shown.string(), texts.select_interface, "never \"(None)\"");
                 find_named(dialogs[0].upcast_ref(), "connection-name")
                     .unwrap()
                     .downcast::<gtk::Entry>()
@@ -2297,14 +2426,16 @@ pub(crate) mod tests {
         assert_eq!(query.text().as_str(), "host");
         assert_eq!(scroll.vadjustment().value(), page_state.scroll);
         let add = find_button(&root, texts.add_rule).unwrap();
+        assert_eq!(
+            add.parent(),
+            query.parent(),
+            "search and add share one line"
+        );
         query.set_text("host39");
         query.emit_by_name::<()>("search-changed", &[]);
         drain();
         assert!(!first.is_visible());
-        assert_eq!(
-            root.first_child().unwrap(),
-            add.clone().upcast::<gtk::Widget>()
-        );
+        assert!(add.is_ancestor(&root.first_child().unwrap()));
         query.set_text("host");
         query.emit_by_name::<()>("search-changed", &[]);
         switch.grab_focus();
@@ -2329,6 +2460,45 @@ pub(crate) mod tests {
         let focus = gtk::prelude::GtkWindowExt::focus(&window).unwrap();
         assert!(focus == query.clone().upcast::<gtk::Widget>() || focus.is_ancestor(&query));
         screenshot(&window, "rules-list.png");
+        // Alt+4 and Alt+2 move between sections, and the tab bar follows.
+        for section in ["connections", "rules"] {
+            gtk::prelude::WidgetExt::activate_action(
+                &window,
+                "win.section",
+                Some(&section.to_variant()),
+            )
+            .unwrap();
+            drain();
+            for name in ["overview", "rules", "applications", "connections", "events"] {
+                let tab = find_named(
+                    &find_named(window.upcast_ref(), "navigation-full").unwrap(),
+                    name,
+                )
+                .unwrap()
+                .downcast::<gtk::ToggleButton>()
+                .unwrap();
+                assert_eq!(tab.is_active(), name == section, "{name} after {section}");
+            }
+        }
+        // The whole row opens its editor; the menu is not the only way.
+        let rule = find_named(window.upcast_ref(), "rule-rule-5")
+            .unwrap()
+            .downcast::<adw::ActionRow>()
+            .unwrap();
+        assert!(rule.is_activatable());
+        rule.emit_by_name::<()>("activated", &[]);
+        drain();
+        let editor = transient(&window);
+        assert_eq!(editor.title().as_deref(), Some(texts.ux.edit_rule));
+        assert_eq!(
+            find_named(editor.upcast_ref(), "rule-target")
+                .unwrap()
+                .downcast::<gtk::Entry>()
+                .unwrap()
+                .text(),
+            "host5.example"
+        );
+        escape(&editor);
         gtk::prelude::WidgetExt::activate_action(&window, "win.new", None).unwrap();
         drain();
         escape(&transient(&window));
@@ -2463,7 +2633,10 @@ pub(crate) mod tests {
         );
         reply_preview(&events, 1, &preview, vec![]);
         let apply = next_request(&requests);
-        assert!(matches!(apply.request, DaemonRequest::ApplyProfile(_)));
+        assert!(matches!(
+            apply.request,
+            DaemonRequest::ApplyPreviewed { .. }
+        ));
         assert!(
             requests.try_recv().is_err(),
             "double activation submits once"
@@ -2620,6 +2793,7 @@ pub(crate) mod tests {
         settings.set_gtk_xft_dpi(original_dpi);
         window.destroy();
         drain();
+        assert_saved_edits_survive_reopening(&app);
         assert_primary_selection_is_confirmed_cancel_safe_and_reopens(&app, texts);
         for language in [
             routelane::config::Language::Tr,
@@ -2641,6 +2815,14 @@ pub(crate) mod tests {
     }
 
     fn answer_initial_overview_reads(requests: &Receiver<UiToDaemon>, events: &Sender<DaemonToUi>) {
+        answer_overview_reads(requests, events, 1);
+    }
+
+    fn answer_overview_reads(
+        requests: &Receiver<UiToDaemon>,
+        events: &Sender<DaemonToUi>,
+        epoch: u64,
+    ) {
         use routelane::{
             ipc::DaemonResponse,
             usage::{events::EventCategory, service::UsageReport},
@@ -2661,7 +2843,7 @@ pub(crate) mod tests {
             };
             events
                 .try_send(DaemonToUi::Response {
-                    epoch: 1,
+                    epoch,
                     response: DaemonResponse::success(read.request_id, result),
                 })
                 .unwrap();
@@ -2719,6 +2901,15 @@ pub(crate) mod tests {
                 Some((window.clone(), previous))
             });
         wait_for(|| widget.width() > 0 && widget.height() > 0);
+        // No client drives frames here, so a theme transition would stay at its
+        // previous state; without animations the current state is drawn.
+        let settings = widget.settings();
+        let animations = settings.is_gtk_enable_animations();
+        settings.set_gtk_enable_animations(false);
+        for _ in 0..10 {
+            drain();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let paintable = gtk::WidgetPaintable::new(Some(widget));
         // The paintable has content only after the widget drew a frame.
         let mut node = None;
@@ -2734,6 +2925,7 @@ pub(crate) mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let Some(node) = node else {
+            settings.set_gtk_enable_animations(animations);
             eprintln!("screenshot {name}: NOT CAPTURED (no rendered frame)");
             return;
         };
@@ -2742,6 +2934,7 @@ pub(crate) mod tests {
         texture
             .save_to_png(std::path::Path::new(&directory).join(name))
             .unwrap();
+        settings.set_gtk_enable_animations(animations);
         if let Some((window, (w, h))) = resized {
             window.set_default_size(w, h);
             drain();
@@ -3004,12 +3197,37 @@ pub(crate) mod tests {
                 category: EventCategory::All
             }
         );
+        let history_status = find_named(window.upcast_ref(), "events-empty-status")
+            .unwrap()
+            .downcast::<adw::StatusPage>()
+            .unwrap();
+        assert!(history_status.is_visible());
+        assert_ne!(history_status.title(), texts.ux.no_events_title);
+        let loading = history_status.title();
+        events
+            .try_send(DaemonToUi::Response {
+                epoch: 1,
+                response: DaemonResponse::failure(
+                    read.request_id,
+                    routelane::ipc::IpcError::new("IPC_TIMEOUT", "timeout"),
+                ),
+            })
+            .unwrap();
+        drain();
+        assert!(history_status.is_visible());
+        assert_ne!(history_status.title(), loading);
+        assert_ne!(history_status.title(), texts.ux.no_events_title);
+        let ui = LAST_UI.with(|slot| slot.borrow().upgrade().unwrap());
+        assert!(ui.controller.session().usage_error().is_none());
+        ui.controller.refresh_events(EventCategory::All);
+        let read = next_request(&requests);
+        assert_eq!(history_status.title(), loading);
         let at = crate::ui::events_page::now_unix_ms();
         let history: Vec<_> = vec![
             EventKind::ApplyFailed {
                 code: "DAEMON_RECONCILIATION_FAILED".into(),
                 message: "failure".into(),
-                rolled_back: true,
+                rolled_back: Some(true),
             },
             EventKind::QuotaWarning {
                 lane_id: "vinn".into(),
@@ -3124,6 +3342,19 @@ pub(crate) mod tests {
         // Broadway has no browser client to acknowledge a resize of a mapped
         // window. Exercise the same widgets in a fresh, initially narrow surface.
         let narrow_shell = Shell::new(texts);
+        for _ in 0..3 {
+            use crate::ui::overview::Tone;
+            narrow_shell
+                .indicator
+                .set_state(Tone::Good, texts.status_healthy);
+            assert!(
+                !narrow_shell.indicator.is_pulsing(),
+                "no hidden frame callbacks"
+            );
+            narrow_shell
+                .indicator
+                .set_state(Tone::Inactive, texts.routing_inactive);
+        }
         let narrow_overview = Overview::new(texts);
         narrow_overview.update(&ui.profile.borrow(), &ui.controller.session());
         narrow_shell.add_page(Section::Overview, &narrow_overview.root);
@@ -3158,8 +3389,19 @@ pub(crate) mod tests {
             narrow_shell.primary.set_label(texts.dashboard.disable);
             narrow_shell.set_status(texts.routing_active, texts.routing_active);
             drain();
-            assert!(narrow_shell.indicator.is_pulsing());
             assert!(narrow_shell.indicator.area.is_mapped());
+            let settings = narrow_shell.indicator.area.settings();
+            let animations = settings.is_gtk_enable_animations();
+            assert_eq!(narrow_shell.indicator.is_pulsing(), animations);
+            settings.set_gtk_enable_animations(false);
+            assert!(!narrow_shell.indicator.is_pulsing());
+            settings.set_gtk_enable_animations(true);
+            assert!(narrow_shell.indicator.is_pulsing());
+            narrow_shell.indicator.area.hide();
+            assert!(!narrow_shell.indicator.is_pulsing());
+            narrow_shell.indicator.area.show();
+            assert!(narrow_shell.indicator.is_pulsing());
+            settings.set_gtk_enable_animations(animations);
             screenshot(&narrow, &format!("header-active-{tag}.png"));
             narrow_shell
                 .indicator
@@ -3176,7 +3418,14 @@ pub(crate) mod tests {
             .unwrap()
             .visible_child()
             .expect("one tab layout is shown");
-        assert_eq!(shown.widget_name(), "navigation-compact");
+        // Names stay at the normal text size; larger text may leave only icons.
+        let names = shown.widget_name() == "navigation-compact";
+        let dpi = gtk::Settings::default().unwrap().gtk_xft_dpi() / 1024;
+        assert!(
+            names || (dpi > 96 && shown.widget_name() == "navigation-icons"),
+            "{} at {dpi} DPI",
+            shown.widget_name()
+        );
         for section in ["overview", "rules", "applications", "connections", "events"] {
             let button = find_mapped(&shown, section)
                 .unwrap_or_else(|| panic!("navigation button {section} is shown"));
@@ -3184,6 +3433,19 @@ pub(crate) mod tests {
                 fully_inside(&button, &narrow),
                 "navigation button {section} fits a 420 px window without scrolling"
             );
+            if !names {
+                continue;
+            }
+            let label = button
+                .downcast::<gtk::ToggleButton>()
+                .unwrap()
+                .child()
+                .unwrap()
+                .last_child()
+                .unwrap()
+                .downcast::<gtk::Label>()
+                .expect("narrow tabs keep their names");
+            assert!(label.is_mapped() && !label.text().is_empty());
         }
         narrow_shell.primary.grab_focus();
         screenshot(&narrow, &format!("overview-narrow-{tag}.png"));
@@ -3335,7 +3597,7 @@ pub(crate) mod tests {
                 .unwrap();
             wait_for(|| row_count(&page, "events-list") == count);
         }
-        // Rapid All → Quota → All must recover after a late quota reply.
+        // A late Quota reply must not replace All or trigger another read.
         events
             .try_send(DaemonToUi::Event {
                 epoch: 1,
@@ -3389,22 +3651,8 @@ pub(crate) mod tests {
                 ),
             })
             .unwrap();
-        let read = next_request(&requests);
-        assert_eq!(
-            read.request,
-            DaemonRequest::ListEvents {
-                category: EventCategory::All
-            }
-        );
-        events
-            .try_send(DaemonToUi::Response {
-                epoch: 1,
-                response: DaemonResponse::success(
-                    read.request_id,
-                    DaemonResult::Events(history.clone()),
-                ),
-            })
-            .unwrap();
+        drain();
+        assert!(requests.try_recv().is_err());
         wait_for(|| row_count(&page, "events-list") == 5);
         let clear = find_named(&page, "events-clear")
             .unwrap()
@@ -3454,6 +3702,8 @@ pub(crate) mod tests {
             })
             .unwrap();
         wait_for(|| row_count(&page, "events-list") == 0);
+        assert!(history_status.is_visible());
+        assert_eq!(history_status.title(), texts.ux.no_events_title);
         let ui = LAST_UI.with(|slot| slot.borrow().upgrade().unwrap());
         assert!(ui.last_desktop_notice.borrow().is_none());
         let mut hidden_notice = None;
@@ -4289,6 +4539,7 @@ pub(crate) mod tests {
         // A reply from before a reconnect approves nothing.
         let preview = activate();
         snapshot(2);
+        answer_overview_reads(&requests, &events, 2);
         reply_preview(&events, 1, &preview, vec![]);
         assert!(visible_dialog(&window).is_none());
         assert!(requests.try_recv().is_err());
@@ -4298,7 +4549,10 @@ pub(crate) mod tests {
         let preview = activate();
         reply_preview(&events, 2, &preview, vec![]);
         let apply = next_request(&requests);
-        let DaemonRequest::ApplyProfile(applied) = &apply.request else {
+        let DaemonRequest::ApplyPreviewed {
+            profile: applied, ..
+        } = &apply.request
+        else {
             panic!("ApplyProfile expected after a current preview");
         };
         assert_eq!(
@@ -4316,6 +4570,67 @@ pub(crate) mod tests {
         screenshot(&window, &format!("overview-scope-{tag}.png"));
         window.destroy();
         drain();
+    }
+
+    fn assert_saved_edits_survive_reopening(app: &adw::Application) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("config.json");
+        let named = |name: &str| {
+            let mut profile = empty_default_profile();
+            profile.name = name.into();
+            profile
+        };
+        let snapshot = |sequence, name: &str| DaemonToUi::Snapshot {
+            epoch: 1,
+            status: DaemonStatus {
+                generation: 0,
+                event_sequence: sequence,
+                health: HealthReport::inactive(),
+                desired_profile_id: Some("default".into()),
+                applied_profile_id: None,
+                last_error: None,
+                primary: Default::default(),
+            },
+            profiles: vec![named(name)],
+        };
+        let shown = |stored: Option<&str>, daemon: &[&str]| {
+            if let Some(name) = stored {
+                let document = ConfigV4 {
+                    profiles: vec![named(name)],
+                    ..Default::default()
+                };
+                ConfigRepository::new(&path).save(&document).unwrap();
+            }
+            let (sender, requests) = async_channel::unbounded();
+            let (events, receiver) = async_channel::unbounded();
+            let window =
+                build_window_with_repository(app, sender, receiver, ConfigRepository::new(&path));
+            let ui = LAST_UI.with(|slot| slot.borrow().upgrade().unwrap());
+            events
+                .try_send(DaemonToUi::ConnectionEstablished { epoch: 1 })
+                .unwrap();
+            for (sequence, name) in daemon.iter().enumerate() {
+                events.try_send(snapshot(sequence as u64, name)).unwrap();
+                drain();
+                if sequence == 0 {
+                    answer_initial_overview_reads(&requests, &events);
+                }
+            }
+            let names = (
+                ui.profile.borrow().name.clone(),
+                ui.document.borrow().profiles[0].name.clone(),
+            );
+            assert_eq!(names.0, names.1);
+            window.destroy();
+            drain();
+            names.0
+        };
+        // Without a file the daemon's profile is the only one.
+        assert_eq!(shown(None, &["Daemon"]), "Daemon");
+        // An edit saved while routing was off is newer than the daemon's copy.
+        assert_eq!(shown(Some("Edited"), &["Applied", "Applied"]), "Edited");
+        // Another client's change is still adopted when nothing differs here.
+        assert_eq!(shown(Some("Applied"), &["Applied", "From CLI"]), "From CLI");
     }
 
     fn assert_primary_selection_is_confirmed_cancel_safe_and_reopens(
@@ -4428,6 +4743,27 @@ pub(crate) mod tests {
         drain();
         wait_for(|| saved_primary().primary == PrimarySelection::Lane("ethernet".into()));
         assert_eq!(saved_primary().backups, vec!["vinn".into()]);
+        // The order is readable without opening the backup list.
+        let order = find_named(window.upcast_ref(), "primary-backups")
+            .unwrap()
+            .downcast::<adw::ExpanderRow>()
+            .unwrap();
+        wait_for(|| order.subtitle() == "vinn");
+        assert!(find_named(order.upcast_ref(), "primary-backup-vinn").is_some());
+        let settings = order.settings();
+        let animations = settings.is_gtk_enable_animations();
+        settings.set_gtk_enable_animations(false);
+        order.set_expanded(true);
+        drain();
+        assert!(
+            find_named(order.upcast_ref(), "primary-backup-vinn")
+                .unwrap()
+                .is_mapped(),
+            "the backup choices unfold in place"
+        );
+        screenshot(&window, "connections-backups.png");
+        order.set_expanded(false);
+        settings.set_gtk_enable_animations(animations);
         assert!(
             requests.try_recv().is_err(),
             "an inactive profile is saved without activating routing"

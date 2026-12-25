@@ -28,7 +28,9 @@ pub fn create_compact_application_row(
     let compact = crate::ui::rule_row::create_compact_rule_row(
         rule, title, subtitle, texts, on_toggle, actions,
     );
-    compact.row.add_prefix(&gtk::Image::from_icon_name(icon));
+    let icon = gtk::Image::from_icon_name(icon);
+    icon.set_pixel_size(32);
+    compact.row.add_prefix(&icon);
     let launch = gtk::Button::with_label(texts.ux.launch_neutral);
     launch.set_widget_name("rule-launch");
     launch.set_valign(gtk::Align::Center);

@@ -64,7 +64,7 @@ pub struct SystemPrimary {
     parent: glib::WeakRef<adw::ApplicationWindow>,
     profile: Rc<RefCell<Profile>>,
     texts: Texts,
-    summary: gtk::Label,
+    summary: adw::ActionRow,
     make: gtk::Button,
     undo: gtk::Button,
     refresh: gtk::Button,
@@ -100,28 +100,29 @@ impl SystemPrimary {
             .description(t.description)
             .build();
         root.set_widget_name("system-primary");
-        let summary = gtk::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .label(t.choose)
-            .build();
+        let summary = adw::ActionRow::builder().title(t.choose).build();
+        summary.set_title_lines(0);
+        summary.set_subtitle_lines(0);
         summary.set_widget_name("system-primary-status");
         root.add(&summary);
-        let buttons = gtk::Box::new(gtk::Orientation::Vertical, 6);
         let make = gtk::Button::with_label(t.make);
         make.set_widget_name("system-primary-make");
-        make.add_css_class("suggested-action");
         let undo = gtk::Button::with_label(t.undo);
         undo.set_widget_name("system-primary-undo");
-        let refresh = gtk::Button::with_label(texts.ux.refresh);
+        let refresh = gtk::Button::builder()
+            .icon_name("view-refresh-symbolic")
+            .tooltip_text(texts.ux.refresh)
+            .build();
+        refresh.update_property(&[gtk::accessible::Property::Label(texts.ux.refresh)]);
+        refresh.add_css_class("flat");
         refresh.set_widget_name("system-primary-refresh");
-        for button in [&make, &undo, &refresh] {
+        for button in [&make, &undo] {
             super::form::wrap_button(button);
-            button.set_halign(gtk::Align::Start);
-            buttons.append(button);
         }
-        root.add(&buttons);
+        for button in [&make, &undo, &refresh] {
+            button.set_valign(gtk::Align::Center);
+            summary.add_suffix(button);
+        }
         let panel = Rc::new(Self {
             root,
             parent: parent.downgrade(),
@@ -405,6 +406,19 @@ impl SystemPrimary {
             self.editable.get() && idle && view.as_ref().is_some_and(|v| v.can_restore),
         );
         self.refresh.set_sensitive(idle);
+        // One button at a time: undo once RouteLane changed the priority,
+        // otherwise the change itself while the system uses another exit.
+        let recorded = view.as_ref().is_some_and(|v| v.has_record);
+        self.undo.set_visible(recorded);
+        self.make.set_visible(
+            !recorded
+                && view.as_ref().is_some_and(|v| {
+                    v.approval.saved_metric != Some(v.approval.metric)
+                        || v.default_interface.as_deref() != Some(&v.approval.identity.interface)
+                }),
+        );
+        self.refresh
+            .set_visible(self.selected_interface().is_some());
         let label = if self.mutating.get() {
             t.busy.to_owned()
         } else if let Some(error) = error.as_ref() {
@@ -440,7 +454,9 @@ impl SystemPrimary {
         } else {
             t.checking.to_owned()
         };
-        self.summary.set_label(&label);
+        let (title, detail) = label.split_once('\n').unwrap_or((&label, ""));
+        self.summary.set_title(&glib::markup_escape_text(title));
+        self.summary.set_subtitle(&glib::markup_escape_text(detail));
         self.summary
             .set_tooltip_text(error.as_ref().map(|e| e.detail.as_str()));
     }
@@ -557,6 +573,7 @@ pub(crate) mod tests {
         panel.update(true);
         drain_until(|| !panel.reading.get());
         assert!(panel.make.is_sensitive());
+        assert!(panel.make.is_visible() && !panel.undo.is_visible());
         crate::ui::window::tests::screenshot(
             &parent,
             &format!(
@@ -631,6 +648,7 @@ pub(crate) mod tests {
         drain_until(|| !panel.is_busy());
         assert!(panel.undo.is_sensitive());
         assert!(!panel.make.is_sensitive());
+        assert!(panel.undo.is_visible() && !panel.make.is_visible());
         panel.undo.emit_clicked();
         find_button(dialog(&parent).upcast_ref(), texts.system_primary.undo)
             .unwrap()

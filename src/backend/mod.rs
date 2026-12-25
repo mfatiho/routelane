@@ -37,6 +37,7 @@ pub use plan::{
     ResolutionSnapshot, RouteMode, MARK_BASE, MARK_MAX, RULE_PRIORITY_BASE, RULE_PRIORITY_MAX,
     TABLE_BASE, TABLE_MAX,
 };
+pub(crate) use planner::check_application_blocks;
 pub use planner::{compile_profile, compile_profile_with_primary, Capability, PlanError};
 pub use policy_route::{
     build_policy_commands, install_steps, lane_unicast_route, retire_steps, transition_steps,

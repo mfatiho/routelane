@@ -8,6 +8,8 @@ pub type LaneHealth = BTreeMap<LaneId, HealthState>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DiagnosticCode {
+    DnsAnswersChanged,
+    DnsLookupFailed,
     LaneInterfaceMissing,
     LaneGatewayUnreachable,
     NftablesFeatureMissing,

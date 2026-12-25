@@ -1,4 +1,8 @@
-use crate::ui::{form::Form, i18n::Texts, rule_row::ReorderDirection};
+use crate::ui::{
+    form::{choice_entry, choice_model, chosen, Form},
+    i18n::Texts,
+    rule_row::ReorderDirection,
+};
 use gtk4::{self as gtk, prelude::*};
 use libadwaita as adw;
 use routelane::domain::{
@@ -108,12 +112,12 @@ pub fn target_text(target: &RuleTarget) -> String {
 
 pub fn action_text(action: &RuleAction, lanes: &[Lane], texts: Texts) -> String {
     match action {
-        RuleAction::Direct => texts.ux.using_system.into(),
+        RuleAction::Direct => texts.action_direct.into(),
         RuleAction::Block => texts.ux.blocked.into(),
         RuleAction::Route(id) => lanes
             .iter()
             .find(|lane| &lane.id == id)
-            .map(|lane| format!("{}: {}", texts.ux.connection, lane.name))
+            .map(|lane| lane.name.clone())
             .unwrap_or_else(|| texts.ux.missing_interface.into()),
     }
 }
@@ -154,6 +158,15 @@ pub fn move_rule(profile: &mut Profile, id: &RuleId, direction: ReorderDirection
     true
 }
 
+/// The connection a form starts with: the saved one, or the only one there is.
+/// With several connections the user chooses.
+pub fn default_lane(saved: Option<&RuleAction>, lanes: &[Lane]) -> Option<usize> {
+    match saved {
+        Some(RuleAction::Route(id)) => lanes.iter().position(|lane| &lane.id == id),
+        _ => (lanes.len() == 1).then_some(0),
+    }
+}
+
 fn lane_missing(action: u32, lane_count: usize) -> bool {
     action == 0 && lane_count == 0
 }
@@ -176,7 +189,7 @@ pub fn open_rule_editor(
     let form = Form::new(
         parent,
         if editing.is_some() {
-            texts.ux.edit
+            texts.ux.edit_rule
         } else {
             texts.add_address_title
         },
@@ -206,29 +219,24 @@ pub fn open_rule_editor(
         .iter()
         .map(|lane| lane.name.as_str())
         .collect::<Vec<_>>();
-    let connection = gtk::DropDown::from_strings(&names);
-    connection.set_widget_name("rule-connection");
-    connection.set_selected(
-        original
-            .as_ref()
-            .and_then(|rule| match &rule.action {
-                RuleAction::Route(id) => lanes
-                    .iter()
-                    .position(|lane| &lane.id == id)
-                    .map(|i| i as u32),
-                _ => None,
-            })
-            .unwrap_or(gtk::INVALID_LIST_POSITION),
+    let connection = gtk::DropDown::new(
+        Some(&choice_model(texts.ux.choose_connection, &names)),
+        None::<&gtk::Expression>,
     );
+    connection.set_widget_name("rule-connection");
+    connection.set_selected(choice_entry(default_lane(
+        original.as_ref().map(|rule| &rule.action),
+        &lanes,
+    )));
     form.field(texts.rule_target_label, &target);
     form.field(texts.rule_action_label, &action);
     let connection_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
-    connection_box.append(
-        &gtk::Label::builder()
-            .label(texts.ux.connection)
-            .xalign(0.0)
-            .build(),
-    );
+    let caption = gtk::Label::builder()
+        .label(texts.ux.connection)
+        .xalign(0.0)
+        .build();
+    caption.add_css_class("heading");
+    connection_box.append(&caption);
     connection_box.append(&connection);
     connection.update_property(&[gtk::accessible::Property::Label(texts.ux.connection)]);
     let missing = gtk::Label::builder()
@@ -282,8 +290,8 @@ pub fn open_rule_editor(
             1 => RuleAction::Direct,
             2 => RuleAction::Block,
             _ => {
-                let Some(lane) = lanes.get(connection.selected() as usize) else {
-                    submit_form.error(texts.select_interface, &connection);
+                let Some(lane) = chosen(&connection).and_then(|index| lanes.get(index)) else {
+                    submit_form.error(texts.ux.choose_connection, &connection);
                     return;
                 };
                 RuleAction::Route(lane.id.clone())
@@ -343,6 +351,43 @@ pub fn open_rule_editor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_form_preselects_only_the_saved_or_the_single_connection() {
+        let lane = |id: &str| Lane {
+            id: id.into(),
+            name: id.into(),
+            interface: id.into(),
+            fallback_lane: None,
+            failure_policy: routelane::domain::LaneFailurePolicy::Block,
+        };
+        let one = [lane("wifi")];
+        let two = [lane("wifi"), lane("vpn")];
+        assert_eq!(default_lane(None, &[]), None);
+        assert_eq!(default_lane(None, &one), Some(0));
+        assert_eq!(default_lane(None, &two), None, "never guess between two");
+        let saved = RuleAction::Route("vpn".into());
+        assert_eq!(default_lane(Some(&saved), &two), Some(1));
+        assert_eq!(
+            default_lane(Some(&saved), &one),
+            None,
+            "a missing saved connection is not replaced silently"
+        );
+    }
+
+    #[test]
+    fn a_direct_rule_is_listed_as_using_the_primary_not_the_system_route() {
+        use crate::ui::i18n::LanguageTexts;
+        use routelane::config::Language;
+        assert_eq!(
+            action_text(&RuleAction::Direct, &[], Language::Tr.texts()),
+            "Ana bağlantıyı kullan"
+        );
+        assert_eq!(
+            action_text(&RuleAction::Direct, &[], Language::En.texts()),
+            "Use the primary connection"
+        );
+    }
+
     #[test]
     fn missing_lane_note_only_replaces_a_route_connection() {
         for (action, lanes, expected) in [(0, 0, true), (0, 1, false), (1, 0, false), (2, 0, false)]

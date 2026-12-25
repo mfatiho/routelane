@@ -11,6 +11,8 @@
 - Grafik ve kota ayrıntıları yalnız bağlantının detay penceresindedir. Günlük sütunlar tüketimi, canlı çizgiler indirme/yükleme hızını gösterir. Tarih aralığı ve sayısal tepe miktarı grafiğin altında görünür. Kota dolması trafiğin durdurulduğu anlamına gelmez.
 - Ayrıntılı olay geçmişi **Olaylar** sekmesinde; canlı hız grafikleri bağlantı ayrıntısındadır.
 
+- 24 Aralık 2026: Her bağlantı satırı, o bağlantıya **kaydedilmiş** etkin uygulama ve kuralları “Atanan: …” olarak gösterir; bu, uygulandıkları anlamına gelmez. Yönlendirme kapalıyken bağlantılar “doğrulanamıyor” diye gösterilmez. “İnternet erişimi sınanmadı” notu yalnız Yönlendirme bölümündedir.
+
 ## Verinin anlamı ve sınırları
 
 Kullanım verisi arayüz sayaçlarından gelir: yalnız RouteLane'in yönlendirdiği

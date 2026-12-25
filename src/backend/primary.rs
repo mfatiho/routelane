@@ -27,7 +27,7 @@ pub struct PrimaryDecision {
     pub effective: FamilyPair<FamilyExit>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FamilyState {
     preferred: Option<LaneId>,
     effective: FamilyExit,
@@ -36,6 +36,7 @@ struct FamilyState {
 
 /// Pure, monotonic-time selector. Bindings are frozen at authorized activation;
 /// neither a new OS-default interface nor interface-name reuse expands them.
+#[derive(Clone)]
 pub struct PrimarySelector {
     bindings: BTreeMap<LaneId, InterfaceIdentity>,
     states: [FamilyState; 2],

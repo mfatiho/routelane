@@ -64,18 +64,21 @@ pub fn counter_delta(previous: Option<&InterfaceSample>, current: &InterfaceSamp
     let Some(previous) = previous else {
         return UsageTotals::default();
     };
-    if previous.ifindex != current.ifindex
-        || current.rx_bytes < previous.rx_bytes
-        || current.tx_bytes < previous.tx_bytes
-    {
+    if previous.ifindex != current.ifindex {
         UsageTotals {
             rx: current.rx_bytes,
             tx: current.tx_bytes,
         }
     } else {
         UsageTotals {
-            rx: current.rx_bytes - previous.rx_bytes,
-            tx: current.tx_bytes - previous.tx_bytes,
+            rx: current
+                .rx_bytes
+                .checked_sub(previous.rx_bytes)
+                .unwrap_or(current.rx_bytes),
+            tx: current
+                .tx_bytes
+                .checked_sub(previous.tx_bytes)
+                .unwrap_or(current.tx_bytes),
         }
     }
 }

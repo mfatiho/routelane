@@ -308,14 +308,14 @@ mod tests {
                 LaneEditError::DuplicateName,
                 routelane::config::Language::Tr.texts(),
             ),
-            "Rota adı benzersiz olmalıdır"
+            "Bu adda bir bağlantı zaten var"
         );
         assert_eq!(
             lane_edit_error_text(
                 LaneEditError::EmptyInterface,
                 routelane::config::Language::En.texts(),
             ),
-            "Lane interface must not be empty"
+            "Select a network interface"
         );
     }
 

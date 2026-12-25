@@ -106,7 +106,9 @@ fn apply_step(
 ) -> (Expect, Result<DaemonResult, IpcError>) {
     (
         Box::new(move |request| match request {
-            DaemonRequest::ApplyProfile(profile) => assert_eq!(profile.id, profile_id.into()),
+            DaemonRequest::ApplyPreviewed { profile, .. } => {
+                assert_eq!(profile.id, profile_id.into())
+            }
             other => panic!("expected ApplyProfile, got {other:?}"),
         }),
         Ok(DaemonResult::Applied(routelane::ipc::ApplyProfileResult {
@@ -341,7 +343,7 @@ async fn apply_profile_reads_schema_v2_and_uses_daemon_protocol() {
             preview_step("work", vec![]),
             (
                 Box::new(|request| match request {
-                    DaemonRequest::ApplyProfile(profile) => {
+                    DaemonRequest::ApplyPreviewed { profile, .. } => {
                         assert_eq!(profile.id, "work".into());
                         assert!(profile.enabled);
                         assert_eq!(profile.lanes[0].interface.as_str(), "wg0");
@@ -890,7 +892,10 @@ async fn apply_timeout_is_reported_and_never_replayed() {
         .unwrap();
         let (mut apply, _) = listener.accept().await.unwrap();
         let request: DaemonEnvelope = read_frame(&mut apply).await.unwrap();
-        assert!(matches!(request.request, DaemonRequest::ApplyProfile(_)));
+        assert!(matches!(
+            request.request,
+            DaemonRequest::ApplyPreviewed { .. }
+        ));
         // Never answered; a resend would arrive as another connection.
         tokio::time::timeout(Duration::from_secs(7), listener.accept())
             .await

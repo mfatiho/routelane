@@ -32,7 +32,7 @@ fn kinds() -> Vec<(EventKind, EventCategory)> {
             EventKind::ApplyFailed {
                 code: "APPLY_FAILED".into(),
                 message: "Apply failed".into(),
-                rolled_back: true,
+                rolled_back: Some(true),
             },
             EventCategory::Problems,
         ),
@@ -88,6 +88,33 @@ fn kinds() -> Vec<(EventKind, EventCategory)> {
             EventCategory::Problems,
         ),
     ]
+}
+
+#[test]
+fn legacy_guessed_rollback_is_not_confirmation() {
+    let record = serde_json::json!({
+        "kind": "ApplyFailed",
+        "code": "DAEMON_HELPER_FAILED",
+        "message": "activation failed",
+        "rolled_back": true
+    });
+    let event: EventKind = serde_json::from_value(record).unwrap();
+    assert!(matches!(
+        event,
+        EventKind::ApplyFailed {
+            rolled_back: None,
+            ..
+        }
+    ));
+    for rolled_back in [None, Some(false), Some(true)] {
+        let event = EventKind::ApplyFailed {
+            code: "DAEMON_HELPER_FAILED".into(),
+            message: "activation failed".into(),
+            rolled_back,
+        };
+        let written = serde_json::to_value(&event).unwrap();
+        assert_eq!(serde_json::from_value::<EventKind>(written).unwrap(), event);
+    }
 }
 
 #[test]
@@ -277,7 +304,7 @@ fn recorded_messages_never_contain_addresses() {
         .record(EventKind::ApplyFailed {
             code: "FAILED".into(),
             message: "resolve 198.51.100.9:443 via 10.0.0.1/24".into(),
-            rolled_back: true,
+            rolled_back: Some(true),
         })
         .unwrap();
     service

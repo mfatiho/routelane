@@ -13,10 +13,10 @@ use tokio::sync::{broadcast, Mutex};
 
 use crate::application::{is_sandbox_launcher, matching_processes, RunningProcess};
 use crate::backend::{
-    policy_hash, routing_preview, AppliedKernelState, ApplyResponse, CleanupResponse,
-    InspectResponse, KernelPlan, OrphanRecoveryResponse, PlanHash, ResolutionSnapshot,
-    RestoreResponse, RoutingPreview, RuntimeActivation, RuntimeApplyResponse, RuntimePhase,
-    RuntimeStatus, TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
+    check_application_blocks, policy_hash, routing_preview, AppliedKernelState, ApplyResponse,
+    CleanupResponse, InspectResponse, KernelPlan, OrphanRecoveryResponse, PlanError, PlanHash,
+    ResolutionSnapshot, RestoreResponse, RoutingPreview, RuntimeActivation, RuntimeApplyResponse,
+    RuntimePhase, RuntimeStatus, TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
 };
 use crate::dns::periodic::resolve_domain;
 use crate::domain::{
@@ -42,6 +42,13 @@ use crate::usage::{
 };
 
 const EVENT_CAPACITY: usize = 32;
+const PREVIEW_LIFETIME: std::time::Duration = std::time::Duration::from_secs(120);
+
+struct PreviewSnapshot {
+    issued: tokio::time::Instant,
+    preview: RoutingPreview,
+    resolutions: ResolutionSnapshot,
+}
 const MAX_CONFIG_BYTES: u64 = 1_048_576;
 const HELPER_BUS_NAME: &str = "io.github.routelane.Helper";
 const HELPER_OBJECT_PATH: &str = "/io/github/routelane/Helper";
@@ -164,6 +171,15 @@ pub trait PrivilegedHelperClient: Send + Sync {
     ) -> Result<RuntimeApplyResponse, DaemonError> {
         Err(DaemonError::protocol_mismatch())
     }
+    /// In-process helpers may share their activation implementation. The
+    /// system client requires the preview-aware method; it never downgrades.
+    async fn activate_previewed(
+        &self,
+        activation: &RuntimeActivation,
+        _preview: &RoutingPreview,
+    ) -> Result<RuntimeApplyResponse, DaemonError> {
+        self.activate_runtime(activation).await
+    }
     async fn restore_runtime(&self, _receipt: &str) -> Result<RuntimeStatus, DaemonError> {
         Err(DaemonError::protocol_mismatch())
     }
@@ -189,6 +205,7 @@ where
 {
     state: Mutex<DaemonState>,
     mutation: Mutex<()>,
+    previews: Mutex<std::collections::VecDeque<PreviewSnapshot>>,
     reconciliation: Mutex<ReconciliationGate>,
     reconciliation_attempts: AtomicU64,
     topology: T,
@@ -213,6 +230,7 @@ where
         Ok(Self {
             state: Mutex::new(DaemonState::new(desired)),
             mutation: Mutex::new(()),
+            previews: Mutex::new(Default::default()),
             reconciliation: Mutex::new(ReconciliationGate::default()),
             reconciliation_attempts: AtomicU64::new(0),
             topology,
@@ -441,21 +459,20 @@ where
                     .collect();
                 Ok(DaemonResult::Profiles(partial_profiles))
             }
-            DaemonRequest::ApplyProfile(profile) => {
-                self.apply_profile(profile).await.map(DaemonResult::Applied)
+            DaemonRequest::ApplyProfile(_) | DaemonRequest::SetRuleEnabled { .. } => {
+                Err(DaemonError::new(
+                    "DAEMON_PREVIEW_REQUIRED",
+                    "preview this profile with a matching RouteLane client before applying",
+                ))
             }
+            DaemonRequest::ApplyPreviewed { profile, preview } => self
+                .apply_previewed(profile, *preview)
+                .await
+                .map(DaemonResult::Applied),
             DaemonRequest::PreviewProfile(profile) => self
                 .preview_profile(profile)
                 .await
                 .map(DaemonResult::Preview),
-            DaemonRequest::SetRuleEnabled {
-                profile_id,
-                rule_id,
-                enabled,
-            } => self
-                .set_rule_enabled(profile_id, rule_id, enabled)
-                .await
-                .map(DaemonResult::Applied),
             DaemonRequest::LaunchApplication {
                 profile_id,
                 rule_id,
@@ -611,6 +628,37 @@ where
             .map_err(|error| DaemonError::validation(format!("{error:?}")))?;
         self.require_helper_protocol().await?;
         let resolutions = self.resolutions.snapshot(&profile).await?;
+        // Refuse here what the helper would refuse after authorization.
+        if let Err(PlanError::ApplicationBlockConflict { steering, block }) =
+            check_application_blocks(&profile, &resolutions)
+        {
+            return Err(DaemonError::new(
+                "DAEMON_APPLICATION_BLOCK_CONFLICT",
+                format!(
+                    "block rule '{}' partially overlaps the earlier rule '{}' and application rules make their order ambiguous; move the block first or split the networks",
+                    block.as_str(),
+                    steering.as_str()
+                ),
+            ));
+        }
+        let preview = self.observe_preview(&profile, &resolutions).await?;
+        let mut previews = self.previews.lock().await;
+        if previews.len() >= 8 {
+            previews.pop_front();
+        }
+        previews.push_back(PreviewSnapshot {
+            issued: tokio::time::Instant::now(),
+            preview: preview.clone(),
+            resolutions,
+        });
+        Ok(preview)
+    }
+
+    async fn observe_preview(
+        &self,
+        profile: &Profile,
+        resolutions: &ResolutionSnapshot,
+    ) -> Result<RoutingPreview, DaemonError> {
         let observed = self
             .helper
             .inspect()
@@ -622,21 +670,59 @@ where
                     "the helper could not observe connected networks, so this profile's local-network impact is unknown; nothing was applied",
                 )
             })?;
-        Ok(routing_preview(&profile, &resolutions, &observed))
+        Ok(routing_preview(profile, resolutions, &observed))
+    }
+
+    async fn apply_previewed(
+        &self,
+        profile: Profile,
+        preview: RoutingPreview,
+    ) -> Result<ApplyProfileResult, DaemonError> {
+        self.ensure_reconciled().await.result?;
+        let _mutation = self.mutation.lock().await;
+        let stale = || {
+            DaemonError::new(
+                "DAEMON_PREVIEW_STALE",
+                "routing preview expired or changed; preview the profile again",
+            )
+        };
+        let snapshot = {
+            let mut previews = self.previews.lock().await;
+            previews.retain(|item| item.issued.elapsed() < PREVIEW_LIFETIME);
+            let index = previews
+                .iter()
+                .rposition(|item| item.preview == preview)
+                .ok_or_else(stale)?;
+            previews.remove(index).ok_or_else(stale)?
+        };
+        if policy_hash(&profile, &snapshot.resolutions) != preview.policy_hash
+            || self
+                .observe_preview(&profile, &snapshot.resolutions)
+                .await?
+                != preview
+            || snapshot.issued.elapsed() >= PREVIEW_LIFETIME
+        {
+            return Err(stale());
+        }
+        self.apply_profile_locked(profile, Some(snapshot)).await
     }
 
     pub async fn apply_profile(&self, profile: Profile) -> Result<ApplyProfileResult, DaemonError> {
         self.ensure_reconciled().await.result?;
         let _mutation = self.mutation.lock().await;
-        self.apply_profile_locked(profile).await
+        self.apply_profile_locked(profile, None).await
     }
 
     async fn apply_profile_locked(
         &self,
         profile: Profile,
+        approved: Option<PreviewSnapshot>,
     ) -> Result<ApplyProfileResult, DaemonError> {
         let previous = self.state.lock().await.applied_profile.clone();
-        let result = self.apply_profile_transaction(profile.clone()).await;
+        let mut rolled_back = None;
+        let result = self
+            .apply_profile_transaction(profile.clone(), approved, &mut rolled_back)
+            .await;
         match &result {
             Ok(_) => {
                 if let Some(usage) = &self.usage {
@@ -663,7 +749,7 @@ where
                 self.record_usage(EventKind::ApplyFailed {
                     code: error.code().to_owned(),
                     message: error.message().to_owned(),
-                    rolled_back: error.code() != "DAEMON_KERNEL_ROLLBACK_FAILED",
+                    rolled_back,
                 })
                 .await
             }
@@ -674,6 +760,8 @@ where
     async fn apply_profile_transaction(
         &self,
         profile: Profile,
+        approved: Option<PreviewSnapshot>,
+        rolled_back: &mut Option<bool>,
     ) -> Result<ApplyProfileResult, DaemonError> {
         if let Err(error) = validate_profile(&profile) {
             let error = DaemonError::validation(format!("{error:?}"));
@@ -696,7 +784,11 @@ where
             state.health = HealthReport::applying();
             state.generation
         };
-        let resolutions = match self.resolutions.snapshot(&profile).await {
+        let resolved = match &approved {
+            Some(snapshot) => Ok(snapshot.resolutions.clone()),
+            None => self.resolutions.snapshot(&profile).await,
+        };
+        let resolutions = match resolved {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 self.record_failure(error.clone()).await;
@@ -709,10 +801,17 @@ where
             resolutions: resolutions.clone(),
             expected_generation,
         };
-        // The helper captures topology, compiles and owns the plan and its
-        // generation; the daemon never sends a preview compiled from older
-        // evidence.
-        let response = match self.helper.activate_runtime(&activation).await {
+        // The helper rechecks the approved impact after authorization
+        // and compiles the plan itself from its fresh topology.
+        let activation_result = match approved {
+            Some(snapshot) => {
+                self.helper
+                    .activate_previewed(&activation, &snapshot.preview)
+                    .await
+            }
+            None => self.helper.activate_runtime(&activation).await,
+        };
+        let response = match activation_result {
             Ok(response) => response,
             Err(error) => {
                 self.record_failure(error.clone()).await;
@@ -736,7 +835,7 @@ where
                 "DAEMON_HELPER_RESPONSE_MISMATCH",
                 "privileged helper armed a runtime that does not match the requested profile",
             );
-            self.restore_runtime_receipt(&response.rollback_receipt)
+            self.restore_runtime_receipt(&response.rollback_receipt, rolled_back)
                 .await?;
             self.record_rolled_back_failure(error.clone()).await;
             return Err(error);
@@ -752,7 +851,7 @@ where
                     "DAEMON_HEALTH_VERIFICATION_FAILED",
                     "live kernel state did not match the applied plan",
                 );
-                self.restore_runtime_receipt(&response.rollback_receipt)
+                self.restore_runtime_receipt(&response.rollback_receipt, rolled_back)
                     .await?;
                 self.record_verification_failure(error.clone(), verified.health)
                     .await;
@@ -767,7 +866,7 @@ where
                         format!("could not inspect live kernel health: {}", error.message()),
                     )
                 };
-                self.restore_runtime_receipt(&response.rollback_receipt)
+                self.restore_runtime_receipt(&response.rollback_receipt, rolled_back)
                     .await?;
                 self.record_rolled_back_failure(error.clone()).await;
                 return Err(error);
@@ -782,6 +881,7 @@ where
             let mut state = self.state.lock().await;
             state.applied = Some(AppliedKernelState::from_plan(&verified.plan));
             state.applied_profile = Some(profile);
+            state.dns_warning = None;
             state.generation = verified.plan.generation;
             state.health = verified.health.clone();
             state.primary = verified.runtime.clone();
@@ -838,8 +938,14 @@ where
         })
     }
 
-    async fn restore_runtime_receipt(&self, receipt: &str) -> Result<(), DaemonError> {
-        if let Err(error) = self.helper.restore_runtime(receipt).await {
+    async fn restore_runtime_receipt(
+        &self,
+        receipt: &str,
+        rolled_back: &mut Option<bool>,
+    ) -> Result<(), DaemonError> {
+        let result = self.helper.restore_runtime(receipt).await;
+        *rolled_back = Some(result.is_ok());
+        if let Err(error) = result {
             // A newer helper commit makes the receipt ineligible; it is never
             // overwritten from here.
             let error = DaemonError::new(
@@ -849,36 +955,102 @@ where
             self.record_kernel_restore_failure(error.clone()).await;
             return Err(error);
         }
+        // The restored policy is a new helper generation. Adopt it now: the
+        // next activation must name it, and the caller records its failure on
+        // top of the state that is really applied.
+        self.follow_runtime_locked(None).await;
         Ok(())
     }
 
+    /// Observe DNS rotation without silently extending the authorized IPs.
+    pub async fn check_domain_answers(&self) {
+        let (profile, generation, policy) = {
+            let state = self.state.lock().await;
+            let (Some(profile), Some(grant)) = (&state.applied_profile, &state.primary.grant)
+            else {
+                return;
+            };
+            if state.primary.phase != RuntimePhase::Armed
+                || !profile
+                    .rules
+                    .iter()
+                    .any(|rule| rule.enabled && matches!(rule.target, RuleTarget::Domain(_)))
+            {
+                return;
+            }
+            (profile.clone(), state.generation, grant.policy_hash)
+        };
+        // Never hold the mutation lock during host resolution.
+        let warning = match self.resolutions.snapshot(&profile).await {
+            Ok(answers) if policy_hash(&profile, &answers) == policy => None,
+            Ok(_) => Some(Diagnostic::new(
+                DiagnosticCode::DnsAnswersChanged,
+                "Domain addresses changed",
+                "Current DNS answers differ from the authorized routing snapshot.",
+                Severity::Warning,
+                DiagnosticSubject::Policy,
+                Some(SuggestedAction::new("Preview and reapply the profile.")),
+            )),
+            Err(_) => Some(Diagnostic::new(
+                DiagnosticCode::DnsLookupFailed,
+                "Domain lookup failed",
+                "The last authorized addresses are still in use. RouteLane will retry.",
+                Severity::Warning,
+                DiagnosticSubject::Policy,
+                None,
+            )),
+        };
+        let _mutation = self.mutation.lock().await;
+        let mut state = self.state.lock().await;
+        if state.generation != generation
+            || state.primary.phase != RuntimePhase::Armed
+            || state.primary.grant.as_ref().map(|grant| grant.policy_hash) != Some(policy)
+            || state.applied_profile.as_ref() != Some(&profile)
+            || state.dns_warning == warning
+        {
+            return;
+        }
+        state.dns_warning = warning;
+        let sequence = advance_event_sequence(&mut state);
+        let _ = self.events.send(DaemonEvent::StateChanged {
+            sequence,
+            generation,
+            health: state.with_dns_warning(state.health.clone()),
+        });
+    }
+
     /// A helper `RuntimeChanged` announcement (or a resync after the helper
-    /// restarted). Stale generations are ignored; the status is re-read and
-    /// paired with Inspect before it is published.
+    /// restarted). It only says that something changed, possibly a while ago:
+    /// the status is re-read and paired with Inspect before it is published.
     pub async fn on_runtime_changed(&self, announced: RuntimeStatus) {
         self.follow_runtime(Some(announced)).await;
     }
 
     /// Re-reads the helper after it (re)appeared on the bus or at startup.
     pub async fn resync_runtime(&self) {
+        // Restore the authorized profile even without a connected GUI.
+        let reconciliation = self.ensure_reconciled().await;
+        if reconciliation.first_wave || reconciliation.result.is_err() {
+            return;
+        }
         self.follow_runtime(None).await;
     }
 
     async fn follow_runtime(&self, announced: Option<RuntimeStatus>) {
         let _mutation = self.mutation.lock().await;
+        self.follow_runtime_locked(announced).await;
+    }
+
+    /// Adopts what Inspect reports. The caller holds the mutation lock, so no
+    /// operation of this daemon is in flight and Inspect is never older than
+    /// the daemon's own state: a lower generation means that the helper was
+    /// cleaned (and possibly armed again) by another client.
+    async fn follow_runtime_locked(&self, announced: Option<RuntimeStatus>) {
         let (profile, current_generation) = {
             let state = self.state.lock().await;
             (state.applied_profile.clone(), state.generation)
         };
-        if announced
-            .as_ref()
-            .is_some_and(|status| status.generation < current_generation)
-        {
-            return;
-        }
-        let announced_policy = announced
-            .as_ref()
-            .map(|status| status.grant.as_ref().map(|grant| grant.policy_hash));
+        let late = announced.is_some_and(|status| status.generation < current_generation);
         let inspected = match self.helper.inspect().await {
             Ok(inspected) => inspected,
             Err(error) => {
@@ -895,18 +1067,18 @@ where
                 && Some(live.content_hash()) == inspected.plan_hash
                 && inspected.runtime.generation == live.generation
                 && runtime_mode_pairs(&inspected.runtime, live)
-                && announced_policy.is_none_or(|policy| {
-                    inspected
-                        .runtime
-                        .grant
-                        .as_ref()
-                        .map(|grant| grant.policy_hash)
-                        == policy
-                })
         });
-        let mut state = self.state.lock().await;
-        if inspected.runtime.generation < state.generation {
+        if inspected.holds_nothing() {
+            self.adopt_removed_runtime(inspected).await;
             return;
+        }
+        let mut state = self.state.lock().await;
+        if late && inspected.runtime == state.primary {
+            return;
+        }
+        if paired.is_none() || state.primary.grant != inspected.runtime.grant {
+            state.applied_profile = None;
+            state.dns_warning = None;
         }
         let health = match &paired {
             Some(plan) => {
@@ -931,11 +1103,6 @@ where
                 state.generation = plan.generation;
                 health
             }
-            None if inspected.applied_plan.is_none() && inspected.runtime.grant.is_none() => {
-                state.applied = None;
-                state.applied_profile = None;
-                HealthReport::inactive()
-            }
             None => HealthReport::from_parts(HealthState::Degraded, Default::default(), vec![]),
         };
         let runtime_events = self
@@ -952,6 +1119,43 @@ where
             primary: state.primary.clone(),
         });
         drop(state);
+        for event in runtime_events {
+            self.record_usage(event).await;
+        }
+    }
+
+    /// The helper holds no policy any more, whoever removed it. Its next
+    /// activation starts from generation zero; resources left without a plan
+    /// are reported for the guided recovery.
+    async fn adopt_removed_runtime(&self, inspected: InspectResponse) {
+        let runtime = inspected.runtime.clone();
+        let runtime_events = {
+            let mut state = self.state.lock().await;
+            state.applied = None;
+            state.applied_profile = None;
+            state.dns_warning = None;
+            state.generation = 0;
+            self.usage
+                .as_ref()
+                .map(|usage| usage.runtime_change(&state.primary, &runtime))
+                .unwrap_or_default()
+        };
+        if let Err(error) = self.adopt_inspected(inspected).await {
+            // Later operations must meet the same refusal, not a passed gate.
+            let mut gate = self.reconciliation.lock().await;
+            gate.completed = false;
+            gate.last_result = Some(Err(error));
+        }
+        {
+            let mut state = self.state.lock().await;
+            state.primary = runtime;
+            let sequence = advance_event_sequence(&mut state);
+            let _ = self.events.send(DaemonEvent::PrimaryChanged {
+                sequence,
+                generation: state.generation,
+                primary: state.primary.clone(),
+            });
+        }
         for event in runtime_events {
             self.record_usage(event).await;
         }
@@ -983,7 +1187,7 @@ where
                 DaemonError::new("DAEMON_RULE_NOT_FOUND", "requested rule is not stored")
             })?;
         rule.enabled = enabled;
-        self.apply_profile_locked(profile).await
+        self.apply_profile_locked(profile, None).await
     }
 
     pub async fn deactivate(&self) -> Result<(), DaemonError> {
@@ -1015,6 +1219,7 @@ where
             let mut state = self.state.lock().await;
             state.applied = None;
             state.applied_profile = None;
+            state.dns_warning = None;
             // Cleanup removed the helper's current plan, so its next activation
             // expects generation zero. event_sequence still orders UI updates.
             state.generation = 0;
@@ -1062,6 +1267,7 @@ where
             let mut state = self.state.lock().await;
             state.applied = None;
             state.applied_profile = None;
+            state.dns_warning = None;
             state.generation = 0;
             state.last_error = None;
         }
@@ -1204,12 +1410,16 @@ where
         }
     }
 
+    /// `None` when the helper no longer holds any policy.
     async fn inspect_plan_health(
         &self,
         profile: Option<&Profile>,
         plan: &KernelPlan,
-    ) -> Result<(HealthReport, RuntimeStatus), DaemonError> {
+    ) -> Result<Option<(HealthReport, RuntimeStatus)>, DaemonError> {
         let inspected = self.helper.inspect().await?;
+        if inspected.holds_nothing() {
+            return Ok(None);
+        }
         let mut runtime = inspected.runtime;
         // A runtime is reported Armed only for the exact plan the daemon verified.
         let unpaired = inspected.generation != Some(plan.generation)
@@ -1227,7 +1437,7 @@ where
             }
             None => inspected.snapshot,
         };
-        Ok((evaluate_health(Some(plan), &snapshot), runtime))
+        Ok(Some((evaluate_health(Some(plan), &snapshot), runtime)))
     }
 
     async fn current_status(&self) -> crate::ipc::DaemonStatus {
@@ -1247,7 +1457,17 @@ where
         let health = match plan.as_ref() {
             None => HealthReport::inactive(),
             Some(plan) => match self.inspect_plan_health(profile.as_ref(), plan).await {
-                Ok((report, runtime)) => {
+                Ok(None) => {
+                    // Cleaned by another client and its announcement missed.
+                    // During an own operation the state is settled there.
+                    if let Ok(_mutation) = self.mutation.try_lock() {
+                        self.follow_runtime_locked(None).await;
+                        return self.state.lock().await.status();
+                    }
+                    primary = RuntimeStatus::default();
+                    HealthReport::inactive()
+                }
+                Ok(Some((report, runtime))) => {
                     primary = runtime;
                     if primary.phase != RuntimePhase::Armed
                         && primary.grant.is_some()
@@ -1282,7 +1502,7 @@ where
             },
         };
         let mut status = base.status();
-        status.health = health;
+        status.health = base.with_dns_warning(health);
         status.primary = primary;
         status
     }
@@ -1359,7 +1579,10 @@ where
                 return Err(error);
             }
         };
+        self.adopt_inspected(inspected).await
+    }
 
+    async fn adopt_inspected(&self, inspected: InspectResponse) -> Result<(), DaemonError> {
         if inspected
             .diagnostics
             .iter()
@@ -1405,7 +1628,7 @@ where
         }
 
         let health = evaluate_health(Some(&plan), &inspected.snapshot);
-        let applied_profile = {
+        let candidate = {
             let state = self.state.lock().await;
             state
                 .desired
@@ -1413,6 +1636,16 @@ where
                 .filter(|profile| profile.id == plan.profile_id)
                 .cloned()
         };
+        // An edited profile can retain its ID. Require the privileged
+        // record's profile identity; older helpers can prove only profiles
+        // whose original resolution snapshot was empty.
+        let applied_profile = candidate.filter(|profile| {
+            kernel_resources_match_plan(&health)
+                && inspected.runtime.grant.as_ref().is_some_and(|grant| {
+                    policy_hash(profile, &ResolutionSnapshot::empty())
+                        == inspected.applied_profile_hash.unwrap_or(grant.policy_hash)
+                })
+        });
         {
             let mut state = self.state.lock().await;
             state.applied = Some(AppliedKernelState::from_plan(&plan));
@@ -1523,12 +1756,14 @@ impl ResolutionProvider for SystemResolutionProvider {
             let RuleTarget::Domain(domain) = &rule.target else {
                 continue;
             };
-            let addresses = resolve_domain(domain)
+            let mut addresses: Vec<_> = resolve_domain(domain)
                 .await
                 .map_err(|error| DaemonError::resolution(error.to_string()))?
                 .into_iter()
                 .map(ip_host_network)
                 .collect();
+            addresses.sort_unstable();
+            addresses.dedup();
             snapshot.insert(rule.id.clone(), addresses);
         }
         Ok(snapshot)
@@ -1629,6 +1864,32 @@ impl PrivilegedHelperClient for SystemPrivilegedHelperClient {
             .call("GetRuntimeProtocol", &())
             .await
             .map_err(|error| runtime_call_error("GetRuntimeProtocol", error))
+    }
+
+    async fn activate_previewed(
+        &self,
+        activation: &RuntimeActivation,
+        preview: &RoutingPreview,
+    ) -> Result<RuntimeApplyResponse, DaemonError> {
+        let activation_json = serde_json::to_string(activation)
+            .map_err(|error| DaemonError::helper(format!("encode activation: {error}")))?;
+        let preview_json = serde_json::to_string(preview)
+            .map_err(|error| DaemonError::helper(format!("encode preview: {error}")))?;
+        let proxy = self.runtime_proxy().await?;
+        let response_json: String = proxy
+            .call("ActivatePreviewed", &(activation_json.as_str(), preview_json.as_str()))
+            .await
+            .map_err(|error| match &error {
+                zbus::Error::MethodError(_, Some(message), _)
+                    if message == "privileged backend failed: routing preview changed after authorization" =>
+                {
+                    DaemonError::new("DAEMON_PREVIEW_STALE", "routing preview changed after authorization; preview the profile again")
+                }
+                _ => runtime_call_error("ActivatePreviewed", error),
+            })?;
+        serde_json::from_str(&response_json).map_err(|error| {
+            DaemonError::helper(format!("decode ActivatePreviewed response: {error}"))
+        })
     }
 
     async fn activate_runtime(

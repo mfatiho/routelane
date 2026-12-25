@@ -6,11 +6,11 @@ use std::time::Instant;
 use routelane::backend::{
     application_cgroup_rule_ids, capture_system_topology, drive_runtime,
     forward_kernel_notifications, validate_privileged_plan, ApplicationCgroupManager, KernelPlan,
-    MonitorTiming, PrivilegedService, ProcessIdentity, RuntimeActivation, RuntimePhase,
-    RuntimeRefresher, RuntimeStatus, ServiceError, SystemPolkitAuthorizer, SystemPrivilegedBackend,
-    TopologySnapshot, MAX_PLAN_JSON_BYTES, RUNTIME_PROTOCOL_VERSION,
+    MonitorTiming, PrivilegedService, ProcessIdentity, RuntimePhase, RuntimeRefresher,
+    RuntimeStatus, ServiceError, SystemPolkitAuthorizer, SystemPrivilegedBackend, TopologySnapshot,
+    MAX_PLAN_JSON_BYTES, RUNTIME_PROTOCOL_VERSION,
 };
-use routelane::domain::RuleSource;
+use routelane::domain::RuleId;
 use serde::Serialize;
 use zbus::object_server::SignalEmitter;
 
@@ -61,24 +61,18 @@ impl DbusHelper2 {
         #[zbus(header)] header: zbus::message::Header<'_>,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<String> {
-        let sender = header.sender().map(|sender| sender.as_str());
-        let uid = self.caller_uid(sender).await?;
-        let topology = capture_topology().await.map_err(zbus::fdo::Error::Failed)?;
-        let cgroups = self.cgroups.clone();
-        let response = self
-            .core
-            .activate_runtime(
-                sender,
-                activation_json,
-                uid,
-                topology,
-                self.started.elapsed(),
-                move |activation| prepare_application_cgroups(&cgroups, activation, uid),
-            )
+        self.activate(activation_json, None, header, emitter).await
+    }
+
+    async fn activate_previewed(
+        &self,
+        activation_json: &str,
+        preview_json: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<String> {
+        self.activate(activation_json, Some(preview_json), header, emitter)
             .await
-            .map_err(to_fdo_error)?;
-        announce(&emitter, &response.status).await;
-        serialize_response(&response)
     }
 
     async fn restore_runtime(
@@ -127,6 +121,37 @@ impl DbusHelper2 {
 }
 
 impl DbusHelper2 {
+    async fn activate(
+        &self,
+        activation_json: &str,
+        preview_json: Option<&str>,
+        header: zbus::message::Header<'_>,
+        emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<String> {
+        let sender = header.sender().map(|sender| sender.as_str());
+        let uid = self.caller_uid(sender).await?;
+        let cgroups = self.cgroups.clone();
+        let started = self.started;
+        let response = self
+            .core
+            .activate_runtime(
+                sender,
+                activation_json,
+                uid,
+                preview_json,
+                move || {
+                    capture_system_topology()
+                        .map(|snapshot| (snapshot, started.elapsed()))
+                        .map_err(|error| error.to_string())
+                },
+                move |rules| prepare_application_cgroups(&cgroups, rules, uid),
+            )
+            .await
+            .map_err(to_fdo_error)?;
+        announce(&emitter, &response.status).await;
+        serialize_response(&response)
+    }
+
     async fn caller_uid(&self, sender: Option<&str>) -> zbus::fdo::Result<u32> {
         let sender =
             sender.ok_or_else(|| zbus::fdo::Error::AccessDenied("missing sender".to_owned()))?;
@@ -177,15 +202,13 @@ async fn capture_topology() -> Result<TopologySnapshot, String> {
 /// Application cgroups must exist before nftables can match them.
 fn prepare_application_cgroups(
     cgroups: &ApplicationCgroupManager,
-    activation: &RuntimeActivation,
+    rules: &[RuleId],
     uid: u32,
 ) -> Result<(), ServiceError> {
-    for rule in &activation.profile.rules {
-        if matches!(rule.source, RuleSource::Application(_)) {
-            cgroups
-                .prepare(&rule.id, uid)
-                .map_err(|error| ServiceError::Backend(error.to_string()))?;
-        }
+    for id in rules {
+        cgroups
+            .prepare(id, uid)
+            .map_err(|error| ServiceError::Backend(error.to_string()))?;
     }
     Ok(())
 }
@@ -630,21 +653,22 @@ async fn run_root_integration_stdio() -> Result<(), Box<dyn std::error::Error>> 
                 activation_json,
                 uid,
                 now_ms,
-            }) => match capture_topology().await {
-                Ok(topology) => service
-                    .activate_runtime(
-                        Some(TEST_SENDER),
-                        &activation_json,
-                        uid,
-                        topology,
-                        std::time::Duration::from_millis(now_ms),
-                        |_| Ok(()),
-                    )
-                    .await
-                    .map(|response| serde_json::json!({"ok": response}))
-                    .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()})),
-                Err(error) => serde_json::json!({"error": error}),
-            },
+            }) => service
+                .activate_runtime(
+                    Some(TEST_SENDER),
+                    &activation_json,
+                    uid,
+                    None,
+                    move || {
+                        capture_system_topology()
+                            .map(|snapshot| (snapshot, std::time::Duration::from_millis(now_ms)))
+                            .map_err(|error| error.to_string())
+                    },
+                    |_| Ok(()),
+                )
+                .await
+                .map(|response| serde_json::json!({"ok": response}))
+                .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()})),
             Ok(RootIntegrationRequest::RefreshRuntime { now_ms }) => match capture_topology().await
             {
                 Ok(topology) => service

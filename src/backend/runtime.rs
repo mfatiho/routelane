@@ -54,6 +54,10 @@ pub struct RuntimeRecord {
     pub profile: Profile,
     pub resolutions: ResolutionSnapshot,
     pub decision: PrimaryDecision,
+    /// Do not recycle a retired mark while old conntrack entries may still
+    /// name it. Older journals can recover the lower bound from the live plan.
+    #[serde(default)]
+    pub(crate) next_lane_slot: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -80,7 +80,8 @@ route, rule, nftables, ownership, and conflict evidence.
    be affected, and existing connections are not guaranteed to move.
 
 Overview highlights what needs attention and the verified applied scope and
-IPv4/IPv6 exits. Saved preferences and local health evidence remain available
+IPv4/IPv6 exits, and names the enabled applications and rules saved for each
+connection. Saved preferences and local health evidence remain available
 under Routing details. Connection lists and shortcuts stay in their own tabs;
 usage charts and quota details are in the selected connection's detail window.
 The system-tray menu shows verified status and offers the same guarded routing
@@ -96,16 +97,23 @@ This is not part of routing activation or automatic failover; it preserves
 `PreserveSystem`. Safe updates require NetworkManager 1.44+; older or unsupported
 managers remain usable for routing, but this action is unavailable. See
 [System primary connection](docs/system-primary.md) for boundaries and recovery.
-Rules and Applications keep Add and Search above their lists; contextual menus
-provide editing, deletion and ordering without permanently expanded controls.
-Ctrl+F focuses search, Ctrl+N opens the current section's editor, and Escape
-cancels dialogs. Preferences contains language settings, with confirmation before
+Rules and Applications keep Search and Add above their lists. Selecting a row
+opens its editor; contextual menus provide editing, deletion and ordering.
+Ctrl+F focuses search, Ctrl+N opens the current section's editor, F5 refreshes
+the status, Alt+1 to Alt+5 switch sections, and Escape cancels dialogs. Preferences contains language settings, with confirmation before
 saving a language change and exiting for restart.
 
 Application routing applies to every new connection from the selected process
 tree, including CDN, authentication, and browser verification endpoints. For a
 browser this also means other tabs in the same browser process use that lane.
 RouteLane does not decrypt HTTPS or infer third-party domains.
+An application rule takes precedence over destination steering. Effective
+explicit destination blocks still apply. If an earlier route only partially
+covers a later block, an application rule for that address family may make
+the ordering ambiguous. The preview and activation refuse this combination,
+whichever connections are up at that moment, instead of silently changing the
+outcome for other applications. Split the overlapping networks or move the
+intended block before the route.
 
 ### CIDR input and duplicate rules
 
@@ -129,11 +137,13 @@ saved domain rules. New helper ApplyPlan requests with duplicate compiled
 verdicts are rejected before kernel mutation. RouteLane uses nftables, not an
 additional iptables backend, and does not remove other programs' rules.
 
-Domain rules currently use the system resolver's IP snapshot when a profile is
-applied. Continuous DNS/TTL refresh is not implemented; a later IP change or a
-browser using a different DNS resolver can therefore miss that snapshot.
-Reapplying the profile refreshes it, but does not guarantee that a browser's
-independent DNS answers will match. Application affinity avoids depending on
+Domain rules use the system resolver's IP snapshot from the approved preview.
+While armed, the user daemon rechecks enabled domains 60 seconds after each
+check completes. The system resolver supplies no TTL. Changed answers trigger
+an Overview warning: **Reapply** to authorize a new snapshot. A failed lookup
+keeps the existing rules and is retried. Checks never change kernel policy.
+A browser using a different resolver may still miss the applied addresses.
+Application affinity avoids depending on
 domain IP snapshots for new connections from supported host processes.
 Connection Health verifies local routing resources, not successful loading of
 an arbitrary website.
@@ -193,8 +203,10 @@ enabled rule in `routing.unmatched_traffic`:
 | `UsePrimary` | Unmatched internet traffic is also sent through the primary connection and its approved backups. Requires the user's explicit choice. |
 
 The kernel plan uses this setting. `UsePrimary` retains the previous behavior;
-it is never selected automatically for new or migrated profiles. The GUI labels
-`Direct` as “Use the primary connection” / “Ana hattı kullan”; it does not
+it is never selected automatically for new or migrated profiles. Subnets of the
+host's own interface addresses, including bridges that are not RouteLane
+connections, stay on the system route unless a rule matches them. The GUI labels
+`Direct` as “Use the primary connection” / “Ana bağlantıyı kullan”; it does not
 bypass RouteLane through the operating system.
 
 In `PreserveSystem`, unmatched traffic carrying another tool's packet or
@@ -204,10 +216,14 @@ never re-marked. `Block` rules still apply. During a transition, the temporary
 guard holds back only the managed scope: the union of active and pending
 explicit rules and RouteLane-owned flows. Unmatched traffic keeps flowing.
 Entering or leaving `UsePrimary` keeps a broad guard.
+During one armed runtime, a surviving connection ID and interface keep their
+mark, table and priority. Removed slots are not reassigned, including after
+helper restart or rollback. Exhausting the 100 slots refuses activation.
+Cleanup ends this history; old connections are not migrated.
 
-Connections offers an “Other traffic” (“Diğer trafik”) selector with choices
-“Route only matching rules” (“Yalnız kuralları yönlendir”) and “Also route
-other traffic through the primary” (“Diğer trafiği de ana hatta yönlendir”).
+Connections offers a “Routing scope” (“Yönlendirme kapsamı”) selector with
+choices “Route only matching rules” (“Yalnız kuralları yönlendir”) and “Route
+all traffic” (“Tüm trafiği yönlendir”).
 A change asks for confirmation; Cancel, Escape or closing the dialog changes
 nothing. Every GUI activation first requests a read-only preview. The migration
 notice, `UsePrimary` and any preview warnings require confirmation before
@@ -225,6 +241,13 @@ rule. Local or lab access covered by an explicit rule follows that rule even
 in `PreserveSystem`; edit or disable the rule if that is unintended. The
 preview describes local policy only; it does not prove a site or lab is
 reachable.
+
+`ApplyPreviewed` consumes a matching snapshot (up to eight recent previews,
+120 seconds each). Changing a live rule, including disabling it, uses the
+same flow. The daemon checks the profile and local impact before activation;
+the helper checks the impact again after authorization. On
+`DAEMON_PREVIEW_STALE`, review and apply again. An already saved draft
+is not proof that activation succeeded.
 
 [Selective routing verification](docs/selective-routing-verification.md)
 records PASS evidence only in an Ubuntu 24.04 x86_64 disposable VM, including
@@ -281,11 +304,13 @@ in separate plans.
 ### Protocol versions and upgrades
 
 Configuration and desired-profile documents use schema version 4. Clients
-and the daemon use IPC protocol 4; runtime activation uses runtime protocol 3,
-with helper journal version 3. A protocol-3 GUI or CLI request is rejected with
+and the daemon use IPC protocol 5; runtime activation uses runtime protocol 3,
+with helper journal version 3. Older GUI and CLI requests are rejected with
 `IPC_UNSUPPORTED_PROTOCOL_VERSION`. A helper that cannot answer
 `GetRuntimeProtocol` with 3 causes `DAEMON_HELPER_PROTOCOL_MISMATCH` before any
-configuration save or kernel change. Install matching daemon and helper versions.
+configuration save or kernel change. Previewed activation also requires
+`Helper2.ActivatePreviewed`; it cannot fall back to an older helper.
+Upgrade the GUI, CLI, daemon and helper together.
 
 A schema-2 helper journal from an older RouteLane installation is cleanup-only.
 Read-only `Inspect` reports `DAEMON_LEGACY_CLEANUP_REQUIRED`, and modern
@@ -460,10 +485,10 @@ family.
 routelanectl apply-profile <config.json> [--profile <id-or-name>] [--acknowledge-routing-impact]
 ```
 
-`apply-profile` always requests a read-only preview before `ApplyProfile`.
+`apply-profile` always requests a read-only preview before `ApplyPreviewed`.
 A migrated document (`routing_notice_pending`), `UsePrimary`, or any preview
 warning requires `--acknowledge-routing-impact`. Without the flag, it explains
-the impact and returns exit code 6 before `ApplyProfile`, leaving the input file
+the impact and returns exit code 6 before `ApplyPreviewed`, leaving the input file
 unchanged. An unavailable preview (`DAEMON_PREVIEW_UNAVAILABLE`) always refuses
 with exit code 4, even with the flag. Apply is sent once; a timeout is reported
 and never replayed. The CLI never rewrites its input file, so a

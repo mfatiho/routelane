@@ -589,6 +589,147 @@ fn empty_exact_domain_resolution_temporarily_emits_no_rules() {
     assert!(plan.rules.is_empty());
 }
 
+fn browser_rule() -> Rule {
+    rule_with(
+        "browser",
+        90,
+        RuleSource::Application(ApplicationSelector {
+            desktop_id: None,
+            executable_path: "/usr/bin/browser".into(),
+            include_children: true,
+            launch: None,
+        }),
+        RuleTarget::Any,
+        RuleAction::Route("vpn".into()),
+    )
+}
+
+#[test]
+fn application_steering_precedes_competing_destinations_but_not_explicit_blocks() {
+    let mut p = profile(
+        vec![lane("vpn", "tun0"), lane("wan", "eth0")],
+        vec![
+            rule("specific", 10, RuleAction::Route("wan".into())),
+            rule_with(
+                "subnet",
+                20,
+                RuleSource::Any,
+                RuleTarget::Cidr("203.0.113.0/24".parse().unwrap()),
+                RuleAction::Route("vpn".into()),
+            ),
+            rule_with(
+                "deny",
+                40,
+                RuleSource::Any,
+                RuleTarget::Ip("192.0.2.1".parse().unwrap()),
+                RuleAction::Block,
+            ),
+            browser_rule(),
+        ],
+    );
+    let topology = topology_for(&[("tun0", "10.0.0.1"), ("eth0", "192.0.2.254")]);
+    for _ in 0..2 {
+        let plan = compile_profile(&p, &topology, &ResolutionSnapshot::empty(), 1).unwrap();
+        assert_eq!(
+            plan.rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["deny", "browser", "specific", "subnet"]
+        );
+        assert_eq!(plan.rules[0].action, CompiledAction::Block);
+        assert_eq!(plan.rules[1].action, CompiledAction::Mark(0x524c0001));
+        assert_eq!(plan.rules[2].action, CompiledAction::Mark(0x524c0002));
+        p.rules.reverse();
+    }
+}
+
+#[test]
+fn application_precedence_cannot_silently_expand_a_later_block_over_a_routed_exception() {
+    let mut p = profile(
+        vec![lane("vpn", "tun0"), lane("wan", "eth0")],
+        vec![
+            rule("exception", 10, RuleAction::Route("wan".into())),
+            rule_with(
+                "deny",
+                20,
+                RuleSource::Any,
+                RuleTarget::Cidr("203.0.113.0/24".parse().unwrap()),
+                RuleAction::Block,
+            ),
+        ],
+    );
+    let topology = topology_for(&[("tun0", "10.0.0.1"), ("eth0", "192.0.2.254")]);
+    let ordinary = compile_profile(&p, &topology, &ResolutionSnapshot::empty(), 1).unwrap();
+    assert_eq!(ordinary.rules[0].id.as_str(), "exception");
+    p.rules.push(browser_rule());
+    assert_eq!(
+        compile_profile(&p, &topology, &ResolutionSnapshot::empty(), 2),
+        Err(PlanError::ApplicationBlockConflict {
+            steering: "exception".into(),
+            block: "deny".into(),
+        })
+    );
+}
+
+#[test]
+fn application_block_conflict_does_not_depend_on_which_lanes_are_up() {
+    let subnet = |id: &str, priority, network: &str, action| {
+        rule_with(
+            id,
+            priority,
+            RuleSource::Any,
+            RuleTarget::Cidr(network.parse().unwrap()),
+            action,
+        )
+    };
+    let mut p = profile(
+        vec![
+            lane("vpn", "tun0"),
+            lane("wan", "eth0"),
+            lane("lte", "wwan0"),
+        ],
+        vec![
+            subnet(
+                "host",
+                10,
+                "203.0.113.7/32",
+                RuleAction::Route("wan".into()),
+            ),
+            subnet("deny", 20, "203.0.113.0/24", RuleAction::Block),
+            browser_rule(),
+        ],
+    );
+    for lane in &mut p.lanes {
+        lane.failure_policy = LaneFailurePolicy::Inactive;
+    }
+    let up: &[(&str, &str)] = &[("tun0", "10.0.0.1"), ("eth0", "192.0.2.254")];
+    let conflict = Err(PlanError::ApplicationBlockConflict {
+        steering: "host".into(),
+        block: "deny".into(),
+    });
+    for lanes in [&[][..], &up[..1], up] {
+        assert_eq!(
+            compile_profile(&p, &topology_for(lanes), &ResolutionSnapshot::empty(), 1),
+            conflict
+        );
+    }
+    // A covering route hides the block only while it exists: when its lane
+    // goes away with the Inactive policy, the partial overlap resurfaces.
+    p.rules.push(subnet(
+        "cover",
+        15,
+        "203.0.112.0/23",
+        RuleAction::Route("lte".into()),
+    ));
+    assert_eq!(
+        compile_profile(&p, &topology_for(up), &ResolutionSnapshot::empty(), 1),
+        conflict
+    );
+    // A cover that never disappears keeps the block unreachable.
+    p.rules.last_mut().unwrap().action = RuleAction::Direct;
+    for lanes in [&[][..], up] {
+        assert!(compile_profile(&p, &topology_for(lanes), &ResolutionSnapshot::empty(), 1).is_ok());
+    }
+}
+
 #[test]
 fn application_source_compiles_to_a_lane_cgroup_mark() {
     let application = ApplicationSelector {

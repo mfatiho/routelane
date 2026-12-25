@@ -6,18 +6,8 @@ use super::{
 };
 use gtk4::{self as gtk, prelude::*};
 use libadwaita::{self as adw, prelude::*};
-use routelane::{
-    domain::Lane,
-    usage::service::{LaneUsage, UsageReport},
-};
+use routelane::{domain::Lane, usage::service::LaneUsage};
 use std::rc::Rc;
-
-fn selected_usage<'a>(report: &'a UsageReport, lane: &Lane) -> Option<&'a LaneUsage> {
-    report
-        .lanes
-        .iter()
-        .find(|usage| usage.lane_id == lane.id && usage.interface == lane.interface.as_str())
-}
 
 pub fn open(
     parent: &adw::ApplicationWindow,
@@ -47,10 +37,11 @@ pub fn open(
     header.set_title_widget(Some(&adw::WindowTitle::new(&lane.name, "")));
     let edit = gtk::Button::with_label(texts.ux.edit);
     edit.connect_clicked(move |_| on_edit());
-    header.pack_end(&edit);
+    header.pack_start(&edit);
     let quota_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
     body.append(&quota_box);
-    let totals = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+    let totals = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    totals.set_homogeneous(true);
     let download = gtk::Label::builder()
         .wrap(true)
         .xalign(0.0)
@@ -61,16 +52,21 @@ pub fn open(
         .xalign(0.0)
         .hexpand(true)
         .build();
+    for total in [&download, &upload] {
+        total.add_css_class("card");
+        total.add_css_class("stat-card");
+    }
     totals.append(&download);
     totals.append(&upload);
     body.append(&totals);
-    body.append(
-        &gtk::Label::builder()
-            .label(texts.usage.daily_usage)
-            .xalign(0.0)
-            .build(),
-    );
-    let modes = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let chart_title = gtk::Label::builder()
+        .label(texts.usage.daily_usage)
+        .xalign(0.0)
+        .build();
+    chart_title.add_css_class("heading");
+    body.append(&chart_title);
+    let modes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    modes.add_css_class("linked");
     let chart = Rc::new(UsageChart::new(texts.language));
     let period = gtk::ToggleButton::with_label(texts.usage.period);
     let seven = gtk::ToggleButton::with_label(texts.usage.last_seven_days);
@@ -125,16 +121,9 @@ pub fn open(
             return;
         }
         let session = controller.session();
-        let unavailable = !session.snapshot_known() || session.usage_error().is_some();
-        let loading = !unavailable && session.usage().is_none();
-        let usage = (!unavailable)
-            .then(|| {
-                session
-                    .usage()
-                    .and_then(|report| selected_usage(report, &lane))
-            })
-            .flatten()
-            .cloned();
+        let loading = session.usage_loading();
+        let usage = session.lane_usage(&lane).cloned();
+        let unavailable = !loading && usage.is_none();
         drop(session);
         let key = (usage.clone(), unavailable, loading);
         if rendered.borrow().as_ref() == Some(&key) {
@@ -153,13 +142,13 @@ pub fn open(
                     "{limit}",
                     &format_limit(quota.settings.limit_bytes, texts.language),
                 );
-            quota_box.append(
-                &gtk::Label::builder()
-                    .label(&summary)
-                    .wrap(true)
-                    .xalign(0.0)
-                    .build(),
-            );
+            let summary = gtk::Label::builder()
+                .label(&summary)
+                .wrap(true)
+                .xalign(0.0)
+                .build();
+            summary.add_css_class("heading");
+            quota_box.append(&summary);
             quota_box.append(&QuotaBar::new(quota, texts.language).area);
             let remaining = texts
                 .usage
@@ -173,13 +162,13 @@ pub fn open(
                 )
                 .replace("{date}", &reset_date(quota.next_reset, texts.language))
                 .replace("{warn}", &quota.settings.warn_percent.to_string());
-            quota_box.append(
-                &gtk::Label::builder()
-                    .label(&remaining)
-                    .wrap(true)
-                    .xalign(0.0)
-                    .build(),
-            );
+            let remaining = gtk::Label::builder()
+                .label(&remaining)
+                .wrap(true)
+                .xalign(0.0)
+                .build();
+            remaining.add_css_class("dim-label");
+            quota_box.append(&remaining);
         }
         if usage.as_ref().is_some_and(|u| !u.available) {
             quota_box.append(&gtk::Label::new(Some(texts.usage.not_connected)));
@@ -203,26 +192,25 @@ pub fn open(
             }
         });
         quota_box.append(&quota);
+        totals.set_visible(usage.is_some());
+        modes.set_sensitive(usage.is_some());
         let (rx, tx) = totals_for(usage.as_ref());
         let timeframe = if usage.as_ref().is_some_and(|u| u.quota.is_some()) {
             texts.usage.period
         } else {
             texts.usage.last_seven_days
         };
-        download.set_label(&format!(
-            "{} ({})\n{} GB · {}",
-            texts.usage.download,
-            timeframe.to_lowercase(),
-            format_gb(rx, texts.language),
-            texts.usage.approximate
-        ));
-        upload.set_label(&format!(
-            "{} ({})\n{} GB · {}",
-            texts.usage.upload,
-            timeframe.to_lowercase(),
-            format_gb(tx, texts.language),
-            texts.usage.approximate
-        ));
+        for (label, name, bytes) in [
+            (&download, texts.usage.download, rx),
+            (&upload, texts.usage.upload, tx),
+        ] {
+            label.set_markup(&format!(
+                "{name} ({})\n<span size=\"x-large\" weight=\"bold\">{} GB</span> · {}",
+                timeframe.to_lowercase(),
+                format_gb(bytes, texts.language),
+                texts.usage.approximate
+            ));
+        }
         chart.update(usage);
         if unavailable {
             chart.summary.set_label(texts.dashboard.usage_unavailable);
@@ -273,36 +261,4 @@ fn totals_for(usage: Option<&LaneUsage>) -> (u64, u64) {
                 (rx.saturating_add(value.rx), tx.saturating_add(value.tx))
             })
     })
-}
-
-#[cfg(test)]
-mod identity_tests {
-    use super::*;
-    #[test]
-    fn reused_lane_id_never_relabels_usage_from_an_old_interface() {
-        let lane = Lane {
-            id: "eth".into(),
-            name: "Ethernet".into(),
-            interface: "eth0".into(),
-            fallback_lane: None,
-            failure_policy: routelane::domain::LaneFailurePolicy::Block,
-        };
-        let mut report = UsageReport {
-            lanes: vec![LaneUsage {
-                lane_id: "eth".into(),
-                interface: "old0".into(),
-                available: true,
-                today: Default::default(),
-                quota: None,
-                daily: vec![],
-                rate: None,
-                recent_rates: vec![],
-            }],
-        };
-        assert!(selected_usage(&report, &lane).is_none());
-        report.lanes[0].interface = "eth0".into();
-        assert!(selected_usage(&report, &lane).is_some());
-        report.lanes[0].lane_id = "other".into();
-        assert!(selected_usage(&report, &lane).is_none());
-    }
 }

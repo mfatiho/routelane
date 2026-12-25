@@ -1,4 +1,4 @@
-//! Daemon IPC v4: the helper owns runtime authority, generations and the
+//! Daemon IPC v5: the helper owns runtime authority, generations and the
 //! applied routing mode; the daemon only verifies, pairs and reports them.
 
 use std::sync::{Arc, Mutex};
@@ -57,6 +57,10 @@ struct HelperState {
     fail_activation: bool,
     /// Reports a mode other than the one its plan was compiled with.
     wrong_mode: bool,
+    /// Every status announced on the bus, in order.
+    announced: Vec<RuntimeStatus>,
+    /// Owned kernel resources are left without a journaled plan.
+    orphaned: bool,
 }
 
 /// Helper2 emulation: compiles and owns the plan, issues receipts.
@@ -157,6 +161,8 @@ impl PrivilegedHelperClient for RuntimeHelper {
             failback_in_ms: None,
         };
         state.live = Some(plan.clone());
+        let armed = state.runtime.clone();
+        state.announced.push(armed);
         Ok(RuntimeApplyResponse {
             status: state.runtime.clone(),
             plan,
@@ -167,10 +173,16 @@ impl PrivilegedHelperClient for RuntimeHelper {
     async fn restore_runtime(&self, receipt: &str) -> Result<RuntimeStatus, DaemonError> {
         let mut state = self.0.lock().unwrap();
         state.restores.push(receipt.to_owned());
-        let (plan, runtime) = state.previous.take().expect("a receipt was issued");
+        let (mut plan, mut runtime) = state.previous.take().expect("a receipt was issued");
+        // Like the real helper: a restored policy is a new generation.
+        if let Some(plan) = &mut plan {
+            plan.generation = state.runtime.generation + 1;
+            runtime.generation = plan.generation;
+        }
         state.live = plan;
-        state.runtime = runtime;
-        Ok(state.runtime.clone())
+        state.runtime = runtime.clone();
+        state.announced.push(runtime.clone());
+        Ok(runtime)
     }
 
     async fn inspect(&self) -> Result<InspectResponse, DaemonError> {
@@ -194,14 +206,15 @@ impl PrivilegedHelperClient for RuntimeHelper {
             None => snapshot,
         };
         Ok(InspectResponse {
+            applied_profile_hash: None,
             generation: plan.as_ref().map(|plan| plan.generation),
             plan_hash: plan.as_ref().map(KernelPlan::content_hash),
             applied_plan: plan,
-            routelane_table_present: state.live.is_some(),
+            routelane_table_present: state.live.is_some() || state.orphaned,
             snapshot,
             diagnostics: vec![],
             // This fake never observes topology: no preview facts.
-            observed_connected_networks: None,
+            observed_connected_networks: Some(vec![]),
             runtime: state.runtime.clone(),
         })
     }
@@ -211,6 +224,7 @@ impl PrivilegedHelperClient for RuntimeHelper {
         state.cleanups += 1;
         state.live = None;
         state.runtime = RuntimeStatus::default();
+        state.announced.push(RuntimeStatus::default());
         Ok(CleanupResponse {
             cleaned: true,
             diagnostics: vec![],
@@ -302,6 +316,75 @@ async fn status<H: PrivilegedHelperClient>(service: &Service<H>) -> DaemonStatus
         Some(DaemonResult::Status(status)) => status,
         other => panic!("unexpected status response {other:?} {:?}", response.error),
     }
+}
+
+#[tokio::test]
+async fn preview_pins_dns_and_later_changes_warn_without_reauthorizing() {
+    use routelane::health::DiagnosticCode;
+    #[derive(Clone)]
+    struct Answers(Arc<Mutex<Option<&'static str>>>);
+    #[async_trait]
+    impl ResolutionProvider for Answers {
+        async fn snapshot(&self, _: &Profile) -> Result<ResolutionSnapshot, DaemonError> {
+            let address = self
+                .0
+                .lock()
+                .unwrap()
+                .ok_or_else(|| DaemonError::helper("DNS unavailable"))?;
+            Ok(ResolutionSnapshot::from_rule(
+                "deny-example".into(),
+                vec![address.parse().unwrap()],
+            ))
+        }
+    }
+    let helper = RuntimeHelper::default();
+    let answers = Answers(Arc::new(Mutex::new(Some("192.0.2.1/32"))));
+    let service = DaemonService::new(
+        EmptyTopology,
+        answers.clone(),
+        helper.clone(),
+        MemoryConfig::default(),
+    )
+    .unwrap();
+    let mut profile = profile();
+    profile.rules[0].target = RuleTarget::Domain("example.org".into());
+    let preview = service.preview_profile(profile.clone()).await.unwrap();
+    let approved = preview.policy_hash;
+    *answers.0.lock().unwrap() = Some("192.0.2.2/32");
+    let request = DaemonRequest::ApplyPreviewed {
+        profile,
+        preview: Box::new(preview),
+    };
+    let response = service
+        .handle(DaemonEnvelope::new("bound", request.clone()))
+        .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert_eq!(
+        service.state().await.primary.grant.unwrap().policy_hash,
+        approved
+    );
+    let replay = service.handle(DaemonEnvelope::new("again", request)).await;
+    assert_eq!(replay.error.unwrap().code, "DAEMON_PREVIEW_STALE");
+    for (answer, expected) in [
+        (
+            Some("192.0.2.2/32"),
+            Some(DiagnosticCode::DnsAnswersChanged),
+        ),
+        (None, Some(DiagnosticCode::DnsLookupFailed)),
+        (Some("192.0.2.1/32"), None),
+    ] {
+        *answers.0.lock().unwrap() = answer;
+        service.check_domain_answers().await;
+        let status = service
+            .handle(DaemonEnvelope::new("status", DaemonRequest::GetStatus))
+            .await;
+        let Some(DaemonResult::Status(status)) = status.result else {
+            panic!("missing status")
+        };
+        assert_eq!(status.health.diagnostics.first().map(|d| d.code), expected);
+        assert_eq!(status.generation, 1);
+    }
+    assert_eq!(helper.0.lock().unwrap().activations, 1);
 }
 
 #[tokio::test]
@@ -412,6 +495,7 @@ async fn daemon_restart_reconciles_valid_runtime() {
     assert_eq!(status.primary.generation, 2);
     assert_eq!(status.primary.phase, RuntimePhase::Armed);
     assert_eq!(status.primary, helper.0.lock().unwrap().runtime);
+    assert!(restarted.state().await.applied_profile.is_none());
 }
 
 #[tokio::test]
@@ -436,7 +520,7 @@ async fn old_protocol_is_rejected_before_mutation() {
 
 #[tokio::test]
 async fn protocol2_peers_are_rejected_before_mutation() {
-    assert_eq!((IPC_PROTOCOL_VERSION, RUNTIME_PROTOCOL_VERSION), (4, 3));
+    assert_eq!((IPC_PROTOCOL_VERSION, RUNTIME_PROTOCOL_VERSION), (5, 3));
     // A protocol-2 GUI/CLI request.
     let helper = RuntimeHelper::default();
     let config = MemoryConfig::default();
@@ -606,4 +690,149 @@ async fn helper_reappearing_resyncs_from_inspect() {
     let status = status(&service).await;
     assert_eq!(status.generation, 2);
     assert_eq!(status.primary.generation, 2);
+}
+
+fn edited_profile() -> Profile {
+    let mut edited = profile();
+    edited.rules[0].target = RuleTarget::Ip("203.0.113.7".parse().unwrap());
+    edited
+}
+
+/// A profile that is armed, then an edit whose activation is rolled back.
+async fn rolled_back_edit() -> (RuntimeHelper, Arc<Service<RuntimeHelper>>) {
+    let helper = RuntimeHelper::default();
+    let service = service(helper.clone(), MemoryConfig::default());
+    service.apply_profile(profile()).await.unwrap();
+    helper.0.lock().unwrap().announced.clear();
+    helper.0.lock().unwrap().wrong_policy = true;
+    let error = service.apply_profile(edited_profile()).await.unwrap_err();
+    assert_eq!(error.code(), "DAEMON_HELPER_RESPONSE_MISMATCH");
+    helper.0.lock().unwrap().wrong_policy = false;
+    (helper, service)
+}
+
+#[tokio::test]
+async fn a_rolled_back_apply_keeps_the_restored_profile_through_queued_announcements() {
+    let (helper, service) = rolled_back_edit().await;
+    let announced = helper.0.lock().unwrap().announced.clone();
+    assert_eq!(
+        announced.iter().map(|s| s.generation).collect::<Vec<_>>(),
+        [2, 3],
+        "the rejected activation, then the restored policy"
+    );
+    for status in announced {
+        service.on_runtime_changed(status).await;
+        let state = service.state().await;
+        assert_eq!(state.applied_profile, Some(profile()));
+        assert_eq!(state.primary, helper.0.lock().unwrap().runtime);
+    }
+    assert_eq!(status(&service).await.health.state, HealthState::Healthy);
+}
+
+#[tokio::test]
+async fn a_rolled_back_apply_can_be_retried_before_any_announcement() {
+    let (_, service) = rolled_back_edit().await;
+    let state = service.state().await;
+    assert_eq!(state.generation, 3, "the restored policy's generation");
+    assert_eq!(state.applied_profile, Some(profile()));
+    assert_eq!(
+        state.last_error.unwrap().code,
+        "DAEMON_HELPER_RESPONSE_MISMATCH",
+        "the failure stays visible"
+    );
+    assert_ne!(state.health.state, HealthState::Healthy);
+    service.apply_profile(edited_profile()).await.unwrap();
+    assert_eq!(
+        service.state().await.applied_profile,
+        Some(edited_profile())
+    );
+}
+
+/// Armed at generation 2, then cleaned by someone other than this daemon.
+async fn cleaned_elsewhere() -> (RuntimeHelper, Arc<Service<RuntimeHelper>>) {
+    let helper = RuntimeHelper::default();
+    let service = service(helper.clone(), MemoryConfig::default());
+    service.apply_profile(profile()).await.unwrap();
+    service
+        .on_runtime_changed(helper.transition(RuntimePhase::Armed))
+        .await;
+    assert_eq!(service.state().await.generation, 2);
+    helper.cleanup().await.unwrap();
+    (helper, service)
+}
+
+async fn assert_noticed_and_reusable(service: &Service<RuntimeHelper>) {
+    let state = service.state().await;
+    assert!(state.applied.is_none());
+    assert!(state.applied_profile.is_none());
+    assert_eq!(state.generation, 0);
+    assert_eq!(state.health.state, HealthState::Inactive);
+    assert_eq!(state.primary.phase, RuntimePhase::Inactive);
+    assert_eq!(state.desired, Some(profile()), "the saved profile stays");
+    service.apply_profile(profile()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cleanup_by_another_client_is_noticed_from_its_announcement() {
+    let (_, service) = cleaned_elsewhere().await;
+    let mut events = service.subscribe();
+    service.on_runtime_changed(RuntimeStatus::default()).await;
+    assert!(matches!(
+        events.try_recv().expect("clients are told"),
+        DaemonEvent::PrimaryChanged { generation: 0, .. }
+    ));
+    assert_noticed_and_reusable(&service).await;
+}
+
+#[tokio::test]
+async fn a_cleanup_whose_announcement_was_missed_is_noticed_by_the_next_status() {
+    let (_, service) = cleaned_elsewhere().await;
+    let status = status(&service).await;
+    assert_eq!(status.applied_profile_id, None);
+    assert_eq!(status.generation, 0);
+    assert_eq!(status.health.state, HealthState::Inactive);
+    assert_noticed_and_reusable(&service).await;
+}
+
+#[tokio::test]
+async fn a_runtime_rearmed_by_another_client_replaces_the_old_generation() {
+    let (helper, service) = cleaned_elsewhere().await;
+    helper
+        .activate_runtime(&RuntimeActivation {
+            protocol_version: RUNTIME_PROTOCOL_VERSION,
+            profile: edited_profile(),
+            resolutions: ResolutionSnapshot::empty(),
+            expected_generation: 0,
+        })
+        .await
+        .unwrap();
+    // The cleanup's own announcement was coalesced away.
+    let armed = helper.0.lock().unwrap().runtime.clone();
+    service.on_runtime_changed(armed.clone()).await;
+    let state = service.state().await;
+    assert_eq!(state.generation, 1);
+    assert_eq!(state.primary, armed);
+    assert_eq!(state.applied.unwrap().plan().generation, 1);
+    assert!(
+        state.applied_profile.is_none(),
+        "another client's policy is not presented as this profile"
+    );
+}
+
+#[tokio::test]
+async fn resources_left_without_a_plan_are_reported_for_recovery() {
+    let (helper, service) = cleaned_elsewhere().await;
+    helper.0.lock().unwrap().orphaned = true;
+    service.on_runtime_changed(RuntimeStatus::default()).await;
+    let state = service.state().await;
+    assert!(state.applied.is_none());
+    assert_eq!(state.last_error.unwrap().code, "DAEMON_ORPHANED_RESOURCES");
+    assert_eq!(
+        service.apply_profile(profile()).await.unwrap_err().code(),
+        "DAEMON_ORPHANED_RESOURCES"
+    );
+    // The guided recovery is available and leads back to a clean state.
+    helper.0.lock().unwrap().orphaned = false;
+    service.recover_orphaned_resources().await.unwrap();
+    service.apply_profile(profile()).await.unwrap();
 }

@@ -26,6 +26,8 @@ pub struct InterfaceTopology {
     pub source_v4: Vec<Ipv4Addr>,
     pub source_v6: Vec<Ipv6Addr>,
     pub connected_networks: Vec<IpNet>,
+    /// The subset the kernel derived from this interface's own addresses.
+    pub kernel_networks: Vec<IpNet>,
 }
 
 impl InterfaceTopology {
@@ -143,6 +145,21 @@ impl TopologySnapshot {
         networks
     }
 
+    /// Subnets of every ready interface's own addresses. Unlike
+    /// `connected_networks` it leaves out link routes added by other software:
+    /// a VPN's `0.0.0.0/1` is steering, not a local network.
+    pub fn kernel_networks(&self) -> Vec<IpNet> {
+        let mut networks = self
+            .interfaces
+            .values()
+            .filter(|entry| entry.link_ready)
+            .flat_map(|entry| entry.kernel_networks.iter().copied())
+            .collect::<Vec<_>>();
+        networks.sort();
+        networks.dedup();
+        networks
+    }
+
     pub fn system_default(&self, family: IpFamily) -> Result<Option<&str>, TopologyError> {
         match &self.defaults[family_index(family)] {
             DefaultSelection::None => Ok(None),
@@ -234,6 +251,7 @@ struct Route {
     #[serde(default)]
     nexthops: Vec<Value>,
     scope: Option<Value>,
+    protocol: Option<Value>,
     #[serde(rename = "type")]
     kind: Option<Value>,
 }
@@ -462,16 +480,24 @@ fn fill_family(
             continue;
         };
         if !default {
-            if route.gateway.is_none()
-                && route.scope.as_ref().is_some_and(|scope| {
-                    scope.as_str() == Some("link")
-                        || scope.as_str() == Some("253")
-                        || number(scope) == Some(253)
-                })
-            {
+            let link_scope = route
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.as_str() == Some("link") || number(scope) == Some(253));
+            // IPv6 routes report no scope; the kernel's own prefix routes are
+            // recognized by their protocol alone.
+            let kernel = route.protocol.as_ref().is_some_and(|protocol| {
+                protocol.as_str() == Some("kernel") || number(protocol) == Some(2)
+            }) && (link_scope || family == IpFamily::V6);
+            if route.gateway.is_none() && (link_scope || kernel) {
                 if let Some(net) = route.dst.as_ref().and_then(|dst| dst.parse::<IpNet>().ok()) {
                     if net.prefix_len() != 0 && net.addr().is_ipv4() == (family == IpFamily::V4) {
-                        interface.connected_networks.push(net.trunc());
+                        if link_scope {
+                            interface.connected_networks.push(net.trunc());
+                        }
+                        if kernel {
+                            interface.kernel_networks.push(net.trunc());
+                        }
                     }
                 }
             }
@@ -547,6 +573,8 @@ fn fill_family(
     for interface in s.interfaces.values_mut() {
         interface.connected_networks.sort();
         interface.connected_networks.dedup();
+        interface.kernel_networks.sort();
+        interface.kernel_networks.dedup();
     }
     Ok(())
 }
