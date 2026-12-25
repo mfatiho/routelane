@@ -2,7 +2,20 @@
 
 Güncelleme: 25 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
-## En son kayıt — VM denemesi: DNS, otomatik adresler, güvenlik düzeltmeleri (25 Aralık 2026)
+## En son kayıt — kota dolmadan bağlantıyı durdurma (25 Aralık 2026)
+
+Tasarım: `docs/superpowers/specs/2026-12-25-quota-stop-design.md` (1. yaklaşımı kullanıcı onayladı); plan: `docs/superpowers/plans/2026-12-25-quota-stop.md`.
+
+- **Ne yapar:** Kota penceresindeki “Kota dolmadan bağlantıyı durdur” (`routing.quota_stop`, varsayılan kapalı) profil uygulanırken bir kez onaylanır. Kullanım durdurma noktasına (varsayılan %95) gelince helper, `inet routelane` içindeki `quota_stop` zinciriyle o arayüzden çıkan her şeyi düşürür; bağlantının kendi yerel ağı açık kalır, hiçbir şey başka bağlantıya geçmez. Yeni dönem, artırılan kota, düzeltilen kullanım veya “Bu dönem yine de kullan” ile açılır.
+- **Yetki sınırı:** Yeni `Helper2.SetStoppedConnections` Polkit sormaz; onayı veren kullanıcıyı, onaylı profildeki listeyi, `Armed` durumunu ve beklenen nesli ister. Her değişiklik tek atomik yığındır. Durdurma günlükte `RuntimeRecord.stopped` içinde durur; yedeğe geçişte, helper yeniden başlayınca ve aynı kullanıcının yeniden uygulamasında korunur.
+- **Ölçüm:** Durdurma noktasına 4 GB kala veya bir değişiklik başarısızsa 2 saniyede bir, yoksa 30 saniyede bir.
+- **Sürümler:** Yapılandırma 4, IPC 5, helper protokolü 3, günlük 3 aynı; kullanılmayan alanlar yazılmaz.
+- **Yerel doğrulama:** `cargo test --all-targets` 785 geçti, 0 başarısız, 5 atlandı; izole GTK (kota penceresi ve “Bu dönem yine de kullan” düğmesi dahil), biçim ve iki özellik kümesinde Clippy geçti. Üç helper koruması bir kopyada bilerek bozuldu, testler üçünü de yakaladı. Helper kodunun testleri koddan sonra yazıldı. Bağımlılıklar değişmedi; RustSec karşılaştırmasında bilinen açık yok, 5 bilgi notu sürüyor.
+- **NOT VERIFIED:** Gerçek çekirdekte hiçbir durdurma denenmedi. `a_quota_stop_cuts_one_connection_until_it_is_released` yazıldı ve derlendi, çalıştırılmadı; yönlendirilen (sanal makine) trafiğini ve IPv6'yı kapsamaz. Gerçek D-Bus/Polkit, kurulu daemon ve gerçek VINN cihazı da denenmedi. Bağımsız inceleme yapılmadı.
+- **Bilinen sınırlar:** Yönlendirme veya daemon kapalıyken çalışmaz; ölçüm aralığı ve yoldaki paketler kadar aşabilir; başka bir değişikliğin parola penceresi açıkken durdurma onu bekler.
+- **Sonraki adım:** Kullanıcı ayrıca onaylarsa yeni bir tek kullanımlık `routelane-test-*` VM'de bu senaryo ve mevcut kök testleri; geçmeden paket vermeyin.
+
+## Önceki kayıt — VM denemesi: DNS, otomatik adresler, güvenlik düzeltmeleri (25 Aralık 2026)
 
 - **Ortam:** Kullanıcının onayladığı tek kullanımlık `routelane-test-u2404-20261225` (Ubuntu 24.04.5 x86_64, çekirdek 6.8.0-155, systemd 255, nft 1.0.9, polkit 124); iş bitince silindi. Kod `197562c`; dosyaların sha256 değerleri VM içinde doğrulandı. Diğer VM'lere ve host ağına dokunulmadı.
 - **DNS (`tests/root/rule_dns_acceptance.sh`) PASS:** gerçek systemd-resolved ve kurulu helper servisi. `PreserveSystem` ve `UsePrimary` altında site adını yalnız kuralın bağlantısı gördü; diğer adlar ve şirket alan adı değişmedi; `kill -9` sonrası adlar korundu; temizlik alan adı listelerini geri getirdi.

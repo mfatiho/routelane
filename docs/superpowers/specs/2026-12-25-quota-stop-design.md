@@ -1,7 +1,6 @@
 # Stop a connection before its quota is exceeded
 
-Date: 25 Dec 2026. Status: **draft, waiting for the user's approval**. No code
-written.
+Date: 25 Dec 2026. Status: **approach 1 approved by the user**.
 
 ## Intent
 
@@ -13,7 +12,7 @@ rule, so that the quota is stopped **before** it is exceeded.
 
 - The operator counts everything the card carries, and so does RouteLane's
   quota (`/sys/class/net/*/statistics`).
-- The daemon samples once a minute. At 100 Mbit/s that is about 750 MB, too
+- The daemon samples every 30 seconds. At 100 Mbit/s that is about 375 MB, too
   coarse to stop in time.
 - A connection's "if it goes down" policy may send its rules to the primary.
   Treating a full quota as "down" would then move private sites to the other
@@ -70,9 +69,10 @@ rule, so that the quota is stopped **before** it is exceeded.
 - The rule lives in the existing `egress_guard` chain of `inet routelane`,
   matches the interface of the authorized identity, and is part of the sealed
   plan and the journal. It survives failover, a helper restart and an upgrade.
-- An activation carries the stop, so there is no open moment at the start.
-- Sampling: every 60 s as today; every 2 s once the connection is within
-  1 GB of its stop point. A failed stop is reported and retried.
+- A new activation keeps an existing stop; otherwise the daemon stops the
+  connection right after the activation.
+- Sampling: every 30 s as today; every 2 s once the connection is within
+  4 GB of its stop point (1 Gbit/s for 30 s). A failed stop is reported and retried.
 
 ## Limits
 
@@ -80,6 +80,7 @@ rule, so that the quota is stopped **before** it is exceeded.
   restarting the computer opens the connection until the next activation.
 - If the daemon is not running, nothing is measured and no new stop happens; an
   existing stop stays.
+- While a password question for another change is open, a stop waits for it.
 - A sender may keep sending for a moment after the stop; that still counts.
 - Devices that share the modem without this computer are not counted.
 
