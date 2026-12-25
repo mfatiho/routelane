@@ -1,22 +1,23 @@
 //! Daemon IPC v5: the helper owns runtime authority, generations and the
 //! applied routing mode; the daemon only verifies, pairs and reports them.
 
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use routelane::backend::{
-    compile_profile, policy_hash, CleanupResponse, CompiledTarget, FamilyExit, InspectResponse,
-    KernelPlan, KernelSnapshot, OrphanRecoveryResponse, ResolutionSnapshot, RestoreResponse,
-    RuntimeActivation, RuntimeApplyResponse, RuntimeGrant, RuntimePhase, RuntimeStatus,
-    SnapshotInput, TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
+    compile_profile, policy_hash, CleanupResponse, CompiledTarget, DestinationExit, FamilyExit,
+    InspectResponse, KernelPlan, KernelSnapshot, OrphanRecoveryResponse, ResolutionSnapshot,
+    RestoreResponse, RuntimeActivation, RuntimeApplyResponse, RuntimeGrant, RuntimePhase,
+    RuntimeStatus, SnapshotInput, TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
 };
 use routelane::daemon::{
     ConfigRepository, DaemonError, DaemonService, PrivilegedHelperClient, ResolutionProvider,
     TopologyProvider,
 };
 use routelane::domain::{
-    HealthState, Profile, ProfileId, Rule, RuleAction, RuleId, RuleSource, RuleTarget,
-    UnmatchedTraffic,
+    HealthState, Lane, LaneFailurePolicy, Profile, ProfileId, Rule, RuleAction, RuleId, RuleSource,
+    RuleTarget, UnmatchedTraffic,
 };
 use routelane::ipc::{
     DaemonEnvelope, DaemonEvent, DaemonRequest, DaemonResult, DaemonStatus, IPC_PROTOCOL_VERSION,
@@ -526,6 +527,117 @@ async fn reapplying_covers_the_addresses_seen_since_the_last_apply() {
     service.deactivate().await.unwrap();
     set(&["192.0.2.4/32"]);
     assert_eq!(apply().await, ["192.0.2.4/32"]);
+}
+
+/// One resolver for the system and one answer per connection.
+struct SplitDns;
+
+#[async_trait]
+impl ResolutionProvider for SplitDns {
+    async fn snapshot(&self, _: &Profile) -> Result<ResolutionSnapshot, DaemonError> {
+        Ok(ResolutionSnapshot::from_rule(
+            "deny-example".into(),
+            vec!["192.0.2.1/32".parse().unwrap()],
+        ))
+    }
+    async fn host_answers(&self, host: &str) -> Result<Vec<IpAddr>, DaemonError> {
+        match host {
+            "example.org" => Ok(vec!["192.0.2.1".parse().unwrap()]),
+            _ => Err(DaemonError::helper("no such name")),
+        }
+    }
+    async fn interface_answers(&self, host: &str, interfaces: &[String]) -> Vec<Vec<IpAddr>> {
+        interfaces
+            .iter()
+            .map(|interface| match (host, interface.as_str()) {
+                ("unknown.example", _) => vec![],
+                (_, "eth0") => vec!["192.0.2.1".parse().unwrap()],
+                (_, "eth1") => vec!["198.51.100.9".parse().unwrap()],
+                _ => vec![],
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn explaining_a_site_reports_every_answer_and_changes_nothing() {
+    let helper = RuntimeHelper::default();
+    let service = DaemonService::new(
+        EmptyTopology,
+        SplitDns,
+        helper.clone(),
+        MemoryConfig::default(),
+    )
+    .unwrap();
+    let mut profile = profile();
+    profile.rules[0].target = RuleTarget::Domain("example.org".into());
+    for (id, interface) in [("a", "eth0"), ("b", "eth1"), ("c", "eth2")] {
+        profile.lanes.push(Lane {
+            id: id.into(),
+            name: id.to_owned(),
+            interface: interface.into(),
+            fallback_lane: None,
+            failure_policy: LaneFailurePolicy::Block,
+        });
+    }
+    let explain = |host: &'static str| {
+        service.handle(DaemonEnvelope::new(
+            "explain",
+            DaemonRequest::ExplainDestination { host: host.into() },
+        ))
+    };
+    let report = |response: routelane::ipc::DaemonResponse| match response.result {
+        Some(DaemonResult::Destination(report)) => report,
+        other => panic!("unexpected {other:?} {:?}", response.error),
+    };
+
+    let off = report(explain("example.org").await);
+    assert!(!off.active);
+    assert_eq!(off.addresses[0].exit, DestinationExit::System);
+
+    service.apply_profile(profile).await.unwrap();
+    let before = service.state().await;
+    let on = report(explain("https://Example.org/login").await);
+    assert_eq!(on.host, "example.org");
+    assert!(on.active);
+    assert!(on.dns_differs());
+    let lanes = on
+        .dns
+        .iter()
+        .map(|a| a.lane_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(lanes, ["a", "b"]);
+    let rows = on
+        .addresses
+        .iter()
+        .map(|a| (a.address.to_string(), a.exit.clone(), a.current))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        [
+            ("192.0.2.1".to_owned(), DestinationExit::Blocked, true),
+            ("198.51.100.9".to_owned(), DestinationExit::System, false),
+        ]
+    );
+    assert_eq!(on.addresses[0].rule_id, Some("deny-example".into()));
+
+    let literal = report(explain("192.0.2.1").await);
+    assert!(literal.dns.is_empty() && literal.addresses[0].current);
+    // Only a connection's own DNS knows this name.
+    let partial = report(explain("lab.example").await);
+    assert!(partial.addresses.iter().all(|address| !address.current));
+
+    for (host, code) in [
+        ("*.example.org", "DAEMON_PROFILE_INVALID"),
+        ("unknown.example", "DAEMON_HELPER_FAILED"),
+    ] {
+        let error = explain(host).await.error.unwrap();
+        assert_eq!(error.code, code, "{host}");
+    }
+    let after = service.state().await;
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.event_sequence, before.event_sequence);
+    assert_eq!(helper.0.lock().unwrap().activations, 1);
 }
 
 #[tokio::test]

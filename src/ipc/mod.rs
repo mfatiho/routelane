@@ -7,8 +7,8 @@ pub use client::DaemonClient;
 pub use framing::{read_frame, write_frame, MAX_FRAME_BYTES};
 pub use protocol::{
     ApplicationAdoptionResult, ApplicationLaunchResult, ApplyProfileResult, DaemonEnvelope,
-    DaemonEvent, DaemonRequest, DaemonResponse, DaemonResult, DaemonStatus, IpcError,
-    OrphanRecoveryResult, IPC_PROTOCOL_VERSION,
+    DaemonEvent, DaemonRequest, DaemonResponse, DaemonResult, DaemonStatus, DestinationAddress,
+    DestinationReport, IpcError, LaneAnswer, OrphanRecoveryResult, IPC_PROTOCOL_VERSION,
 };
 pub use server::{socket_path, DaemonRequestHandler, UnixSocketServer};
 

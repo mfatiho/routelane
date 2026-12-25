@@ -13,15 +13,16 @@ use tokio::sync::{broadcast, Mutex};
 
 use crate::application::{is_sandbox_launcher, matching_processes, RunningProcess};
 use crate::backend::{
-    check_application_blocks, policy_hash, routing_preview, AppliedKernelState, ApplyResponse,
-    CleanupResponse, InspectResponse, KernelPlan, OrphanRecoveryResponse, PlanError, PlanHash,
-    ResolutionSnapshot, RestoreResponse, RoutingPreview, RuntimeActivation, RuntimeApplyResponse,
-    RuntimePhase, RuntimeStatus, TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
+    check_application_blocks, destination_exit, policy_hash, routing_preview, AppliedKernelState,
+    ApplyResponse, CleanupResponse, DestinationExit, InspectResponse, KernelPlan,
+    OrphanRecoveryResponse, PlanError, PlanHash, ResolutionSnapshot, RestoreResponse,
+    RoutingPreview, RuntimeActivation, RuntimeApplyResponse, RuntimePhase, RuntimeStatus,
+    TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
 };
-use crate::dns::periodic::resolve_domain;
+use crate::dns::{periodic::resolve_domain, resolved::interface_answers};
 use crate::domain::{
-    normalize_lane_names, validate_profile, HealthState, Lane, Profile, ProfileId, RuleId,
-    RuleSource, RuleTarget,
+    normalize_lane_names, parse_host, validate_profile, HealthState, Lane, Profile, ProfileId,
+    RuleId, RuleSource, RuleTarget,
 };
 use crate::health::{
     evaluate_health, kernel_resources_match_plan, Diagnostic, DiagnosticCode, DiagnosticSubject,
@@ -29,8 +30,8 @@ use crate::health::{
 };
 use crate::ipc::{
     ApplicationAdoptionResult, ApplicationLaunchResult, ApplyProfileResult, DaemonEnvelope,
-    DaemonEvent, DaemonRequest, DaemonResponse, DaemonResult, IpcError, OrphanRecoveryResult,
-    IPC_PROTOCOL_VERSION,
+    DaemonEvent, DaemonRequest, DaemonResponse, DaemonResult, DestinationAddress,
+    DestinationReport, IpcError, LaneAnswer, OrphanRecoveryResult, IPC_PROTOCOL_VERSION,
 };
 
 use super::observed::ObservedAnswers;
@@ -132,6 +133,15 @@ pub trait TopologyProvider: Send + Sync {
 #[async_trait]
 pub trait ResolutionProvider: Send + Sync {
     async fn snapshot(&self, profile: &Profile) -> Result<ResolutionSnapshot, DaemonError>;
+    /// What a program on this computer is told for `host` right now.
+    async fn host_answers(&self, _host: &str) -> Result<Vec<IpAddr>, DaemonError> {
+        Err(DaemonError::resolution("host lookups are unavailable"))
+    }
+    /// What the DNS servers of each interface answer, in order; empty when an
+    /// interface has none or gave no answer.
+    async fn interface_answers(&self, _host: &str, interfaces: &[String]) -> Vec<Vec<IpAddr>> {
+        vec![vec![]; interfaces.len()]
+    }
 }
 
 #[async_trait]
@@ -476,6 +486,10 @@ where
                 .preview_profile(profile)
                 .await
                 .map(DaemonResult::Preview),
+            DaemonRequest::ExplainDestination { host } => self
+                .explain_destination(&host)
+                .await
+                .map(DaemonResult::Destination),
             DaemonRequest::LaunchApplication {
                 profile_id,
                 rule_id,
@@ -656,6 +670,90 @@ where
             resolutions,
         });
         Ok(preview)
+    }
+
+    /// Which connection new traffic to `host` uses under the applied policy.
+    /// Reads and resolves only.
+    pub async fn explain_destination(&self, host: &str) -> Result<DestinationReport, DaemonError> {
+        let host = parse_host(host)
+            .ok_or_else(|| DaemonError::validation("enter a site name, address or URL"))?;
+        let _ = self.ensure_reconciled().await;
+        let (plan, lanes) = {
+            let state = self.state.lock().await;
+            let plan = state.applied.as_ref().map(|applied| applied.plan().clone());
+            let lanes = match (&plan, &state.desired) {
+                (Some(plan), _) => plan
+                    .lanes
+                    .iter()
+                    .map(|lane| (lane.id.clone(), lane.interface.clone()))
+                    .collect(),
+                (None, Some(profile)) => profile
+                    .lanes
+                    .iter()
+                    .map(|lane| (lane.id.clone(), lane.interface.as_str().to_owned()))
+                    .collect(),
+                (None, None) => vec![],
+            };
+            (plan, lanes)
+        };
+        let (current, dns) = if let Ok(address) = host.parse::<IpAddr>() {
+            (vec![address], vec![])
+        } else {
+            let interfaces = lanes
+                .iter()
+                .map(|(_, interface)| interface.clone())
+                .collect::<Vec<_>>();
+            let (current, answers) = tokio::join!(
+                self.resolutions.host_answers(&host),
+                self.resolutions.interface_answers(&host, &interfaces)
+            );
+            let dns = lanes
+                .into_iter()
+                .zip(answers)
+                .filter(|(_, addresses)| !addresses.is_empty())
+                .map(|((lane_id, interface), mut addresses)| {
+                    addresses.sort_unstable();
+                    addresses.dedup();
+                    LaneAnswer {
+                        lane_id,
+                        interface,
+                        addresses,
+                    }
+                })
+                .collect::<Vec<_>>();
+            match current {
+                Ok(current) => (current, dns),
+                // One connection's DNS may still know the name.
+                Err(_) if !dns.is_empty() => (vec![], dns),
+                Err(error) => return Err(error),
+            }
+        };
+        let addresses = current
+            .iter()
+            .chain(dns.iter().flat_map(|answer| &answer.addresses))
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|address| {
+                let (exit, rule_id) = plan
+                    .as_ref()
+                    .map_or((DestinationExit::System, None), |plan| {
+                        destination_exit(plan, address)
+                    });
+                DestinationAddress {
+                    address,
+                    exit,
+                    rule_id,
+                    current: current.contains(&address),
+                }
+            })
+            .collect();
+        Ok(DestinationReport {
+            host,
+            active: plan.is_some(),
+            addresses,
+            dns,
+        })
     }
 
     /// Adds the addresses seen since the last apply, which this preview then
@@ -1817,6 +1915,16 @@ impl ResolutionProvider for SystemResolutionProvider {
             snapshot.insert(rule.id.clone(), addresses);
         }
         Ok(snapshot)
+    }
+
+    async fn host_answers(&self, host: &str) -> Result<Vec<IpAddr>, DaemonError> {
+        resolve_domain(host)
+            .await
+            .map_err(|error| DaemonError::resolution(error.to_string()))
+    }
+
+    async fn interface_answers(&self, host: &str, interfaces: &[String]) -> Vec<Vec<IpAddr>> {
+        interface_answers(host, interfaces).await
     }
 }
 

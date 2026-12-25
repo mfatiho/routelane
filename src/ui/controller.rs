@@ -1,11 +1,11 @@
-use crate::models::{DaemonToUi, UiToDaemon};
+use crate::models::{DaemonToUi, UiRequest, UiToDaemon};
 use crate::ui::session::{AfterSave, UiEffect, UiSession};
 use async_channel::Sender;
 use routelane::backend::RoutingPreview;
 use routelane::config::{ConfigV4, PersistenceRequest, PersistenceWorker};
 use routelane::domain::{LaneId, Profile};
 use routelane::ipc::DaemonEvent;
-use routelane::ipc::{DaemonRequest, DaemonResult, IpcError};
+use routelane::ipc::{DaemonRequest, DaemonResult, DestinationReport, IpcError};
 use routelane::usage::{events::EventCategory, quota::LaneQuota, store::QuotaCrossing};
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::BTreeMap;
@@ -37,7 +37,11 @@ pub struct UiController {
     quota_observers: RefCell<Vec<QuotaCallback>>,
     quota_ready: RefCell<BTreeMap<String, QuotaWait>>,
     event_category: Cell<EventCategory>,
+    /// The outstanding "check a site" request and its callback.
+    explain_ready: RefCell<Option<(String, ExplainCallback)>>,
 }
+
+type ExplainCallback = Box<dyn FnOnce(Result<DestinationReport, IpcError>)>;
 
 type PreviewCallback = Box<dyn FnOnce(Result<RoutingPreview, IpcError>)>;
 
@@ -69,6 +73,7 @@ impl UiController {
             preview_ready: RefCell::new(None),
             quota_observers: RefCell::new(vec![]),
             quota_ready: RefCell::new(BTreeMap::new()),
+            explain_ready: RefCell::new(None),
             event_category: Cell::new(EventCategory::All),
         });
         if let Some(worker) = persistence {
@@ -294,6 +299,50 @@ impl UiController {
         }
     }
 
+    /// Asks where new traffic to `host` goes. It is read-only, so it neither
+    /// waits for nor blocks an operation; a newer question replaces an older.
+    pub fn explain(self: &Rc<Self>, host: String, on_ready: ExplainCallback) {
+        let request = UiRequest::new(DaemonRequest::ExplainDestination { host });
+        *self.explain_ready.borrow_mut() = Some((request.request_id.clone(), on_ready));
+        self.execute(vec![UiEffect::Send(request)]);
+    }
+
+    /// Delivers an explain reply. Returns whether `message` was only that.
+    fn finish_explain(&self, message: &DaemonToUi) -> bool {
+        let waiting = |id: &str| {
+            self.explain_ready
+                .borrow()
+                .as_ref()
+                .is_some_and(|(waiting, _)| waiting == id)
+        };
+        let (outcome, only) = match message {
+            DaemonToUi::Response { response, .. } if waiting(&response.request_id) => (
+                match (&response.error, &response.result) {
+                    (Some(error), _) => Err(error.clone()),
+                    (None, Some(DaemonResult::Destination(report))) => Ok(report.clone()),
+                    _ => Err(IpcError::new("IPC_INVALID_RESPONSE", "unexpected reply")),
+                },
+                true,
+            ),
+            DaemonToUi::DaemonUnavailable {
+                request_id: Some(id),
+                error,
+                ..
+            } if waiting(id) => (Err(error.clone()), true),
+            DaemonToUi::DaemonUnavailable {
+                request_id: None,
+                error,
+                ..
+            } => (Err(error.clone()), false),
+            _ => return false,
+        };
+        let wait = self.explain_ready.borrow_mut().take();
+        if let Some((_, on_ready)) = wait {
+            on_ready(outcome);
+        }
+        only
+    }
+
     pub fn clear_events(self: &Rc<Self>) -> bool {
         self.request(DaemonRequest::ClearEvents, None)
     }
@@ -356,6 +405,9 @@ impl UiController {
     }
 
     pub fn receive(self: &Rc<Self>, message: DaemonToUi) {
+        if self.finish_explain(&message) {
+            return;
+        }
         let is_snapshot = matches!(message, DaemonToUi::Snapshot { .. });
         let usage_notice = match &message {
             DaemonToUi::Event { epoch, event } if *epoch == self.session().connection_epoch() => {
@@ -562,7 +614,6 @@ impl UiController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::UiRequest;
     use routelane::config::PersistenceResult;
     use routelane::domain::Profile;
     use routelane::health::HealthReport;
@@ -601,6 +652,58 @@ mod tests {
             context.iteration(false);
         }
     }
+    #[test]
+    fn a_site_check_neither_waits_for_nor_disturbs_an_operation() {
+        run(true, |controller, requests, _, _, context| {
+            assert!(controller.request(DaemonRequest::Deactivate, None));
+            let outcome = Rc::new(RefCell::new(vec![]));
+            let ask = || {
+                let outcome = outcome.clone();
+                controller.explain(
+                    "example.org".into(),
+                    Box::new(move |reply| outcome.borrow_mut().push(reply.is_ok())),
+                );
+                drain(context);
+                let mut last = None;
+                while let Ok(UiToDaemon::Request(request)) = requests.try_recv() {
+                    last = Some(request);
+                }
+                last.unwrap()
+            };
+            let request = ask();
+            assert_eq!(
+                request.request,
+                DaemonRequest::ExplainDestination {
+                    host: "example.org".into()
+                }
+            );
+            let report = DestinationReport {
+                host: "example.org".into(),
+                active: true,
+                addresses: vec![],
+                dns: vec![],
+            };
+            controller.receive(DaemonToUi::Response {
+                epoch: 1,
+                response: DaemonResponse::success(
+                    request.request_id,
+                    DaemonResult::Destination(report),
+                ),
+            });
+            // A slow resolver is not a lost daemon.
+            let request = ask();
+            controller.receive(DaemonToUi::DaemonUnavailable {
+                epoch: 1,
+                request_id: Some(request.request_id),
+                error: IpcError::new("IPC_TIMEOUT", "timeout"),
+            });
+            assert_eq!(*outcome.borrow(), [true, false]);
+            assert!(controller.session().snapshot_known());
+            assert!(controller.session().last_error().is_none());
+            assert!(controller.session().is_busy());
+        });
+    }
+
     fn run(
         active: bool,
         test: impl FnOnce(

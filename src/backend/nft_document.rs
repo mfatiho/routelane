@@ -240,7 +240,7 @@ fn destination(n: &IpNet) -> Value {
         network(n),
     )
 }
-fn ready(lane: &LanePlan, f: IpFamily) -> bool {
+pub(super) fn ready(lane: &LanePlan, f: IpFamily) -> bool {
     lane.availability == LaneAvailability::Available
         && lane.identity.as_ref().is_some_and(|identity| {
             identity.ifindex > 0
@@ -355,7 +355,7 @@ fn source_proof(plan: &KernelPlan, f: IpFamily) -> Option<Value> {
     ))
 }
 
-fn primary_mark(plan: &KernelPlan, f: IpFamily) -> Option<u32> {
+pub(super) fn primary_mark(plan: &KernelPlan, f: IpFamily) -> Option<u32> {
     let exit = if f == IpFamily::V4 {
         &plan.primary.effective.v4
     } else {
@@ -393,7 +393,7 @@ fn rule_predicates(rule: &CompiledRule) -> Vec<Value> {
 }
 
 /// The lane mark an explicit rule steers to, or `None` when it rejects.
-fn rule_mark(plan: &KernelPlan, rule: &CompiledRule) -> Option<u32> {
+pub(super) fn rule_mark(plan: &KernelPlan, rule: &CompiledRule) -> Option<u32> {
     let mark = match rule.action {
         CompiledAction::Mark(m) => Some(m),
         CompiledAction::Direct => primary_mark(plan, rule.family),

@@ -2,7 +2,18 @@
 
 Güncelleme: 25 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
-## En son kayıt — sürekli gelen DNS uyarısı (25 Aralık 2026)
+## En son kayıt — “Site denetle” (25 Aralık 2026)
+
+Kullanıcı önerilen özellikleri sırayla istedi: (1) bu araç, (2) adreslerin kendiliğinden güncellenmesi ve `*.site.com` kuralları, (3) kota koruması.
+
+- **Ne yapar:** Bir site adı, IP adresi veya yapıştırılan bağlantı için yeni bağlantıların hangi hattan çıktığını, bunu hangi kuralın belirlediğini ve bağlantıların DNS sunucularının farklı yanıt verip vermediğini gösterir. Gerekirse “Kural ekle” (hedef dolu gelir) veya “Yeniden uygula” (önizlemeyle) sunar. Kurallar sayfası, ana menü, Ctrl+K ve `routelanectl explain <site> [--json]`.
+- **Nasıl:** Yeni salt okunur `ExplainDestination` isteği. `src/backend/destination.rs` etkin planı çekirdek zincirinin sırasıyla değerlendirir ve kural üreticisinin kendi yardımcılarını kullanır; sıra değişirse ikisi birlikte değişmelidir. Bağlantı başına DNS, systemd-resolved'ın `ResolveHostname` çağrısıyla sorulur (`src/dns/resolved.rs`); yoksa bu bölüm boş kalır.
+- **Değişmeyenler:** IPC sürümü 5 (eklemeli istek; eski daemon yalnız bu isteği reddeder), helper protokolü, yetkiler, çekirdek politikası, yapılandırma şeması.
+- **Sınır:** Uygulama atamaları hedefe değil programa bağlı olduğundan sonuca katılmaz (pencerede yazar). Sitenin açıldığını göstermez. Sonuç plandan hesaplanır, paket gönderilmez.
+- **Yerel doğrulama:** Test, izole GTK, özel D-Bus NetworkManager, biçim ve iki özellik kümesinde Clippy geçti. Bağlantı başına DNS bu makinede salt okunur denendi. Kurulu daemon ile gerçek oturum NOT VERIFIED; bağımsız inceleme yapılmadı.
+- **Sonraki adım:** Kendiliğinden adres güncellemesi, kullanıcının her adresi onayladığı bugünkü sınırı değiştirir; kod yazmadan önce tasarımına kullanıcı karar vermelidir.
+
+## Önceki kayıt — sürekli gelen DNS uyarısı (25 Aralık 2026)
 
 Kullanıcı 0.1.3'ü kurdu; “DNS adresleri değişti” uyarısı her yeniden uygulamadan sonra geri geliyordu. Commit atılmadı.
 

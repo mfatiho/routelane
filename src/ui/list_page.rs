@@ -203,6 +203,17 @@ impl ListPage {
             title.add_css_class("heading");
             line.append(&title);
         }
+        if section == Section::Rules {
+            let check = gtk::Button::builder()
+                .icon_name("find-location-symbolic")
+                .tooltip_text(texts.site.menu)
+                .action_name("win.check-site")
+                .valign(gtk::Align::Center)
+                .build();
+            check.set_widget_name("rules-check-site");
+            check.update_property(&[gtk::accessible::Property::Label(texts.site.menu)]);
+            line.append(&check);
+        }
         line.append(&add);
         let head = gtk::Box::new(gtk::Orientation::Vertical, 6);
         head.set_widget_name(&format!("{}-toolbar", section.name()));

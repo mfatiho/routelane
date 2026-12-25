@@ -908,3 +908,68 @@ async fn apply_timeout_is_reported_and_never_replayed() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("IPC_TIMEOUT"));
     assert!(!server.await.unwrap(), "the apply was not replayed");
 }
+
+#[tokio::test]
+async fn explain_names_the_exit_rule_and_disagreeing_dns() {
+    use routelane::backend::DestinationExit;
+    use routelane::ipc::{DestinationAddress, DestinationReport, LaneAnswer};
+    let runtime = TempDir::new().unwrap();
+    let address = |text: &str| text.parse().unwrap();
+    let report = DestinationReport {
+        host: "example.org".into(),
+        active: true,
+        addresses: vec![
+            DestinationAddress {
+                address: address("192.0.2.1"),
+                exit: DestinationExit::Lane {
+                    lane_id: "vinn".into(),
+                    interface: "wwan0".into(),
+                },
+                rule_id: Some("rule-1".into()),
+                current: true,
+            },
+            DestinationAddress {
+                address: address("198.51.100.9"),
+                exit: DestinationExit::System,
+                rule_id: None,
+                current: false,
+            },
+        ],
+        dns: [
+            ("vinn", "wwan0", "192.0.2.1"),
+            ("lan", "eth0", "198.51.100.9"),
+        ]
+        .map(|(lane, interface, answer)| LaneAnswer {
+            lane_id: lane.into(),
+            interface: interface.into(),
+            addresses: vec![address(answer)],
+        })
+        .into(),
+    };
+    serve_once(
+        runtime.path(),
+        |request| {
+            assert_eq!(
+                *request,
+                DaemonRequest::ExplainDestination {
+                    host: "https://example.org/x".into()
+                }
+            )
+        },
+        Ok(DaemonResult::Destination(report)),
+    )
+    .await;
+    let output = run_cli(runtime.path(), &["explain", "https://example.org/x"]).await;
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "192.0.2.1 exit=wwan0 rule=rule-1\n",
+        "198.51.100.9 exit=system rule=- (not in the current system answer)",
+        "dns eth0: 198.51.100.9",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+
+    let usage = run_cli(runtime.path(), &["explain"]).await;
+    assert_eq!(usage.status.code(), Some(2));
+}

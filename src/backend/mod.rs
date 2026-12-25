@@ -1,4 +1,5 @@
 mod cgroup;
+mod destination;
 mod inspect;
 mod interface_settings;
 mod legacy_journal;
@@ -20,6 +21,8 @@ mod transaction;
 pub use cgroup::{
     application_cgroup_rule_ids, ApplicationCgroupManager, CgroupError, ProcessIdentity,
 };
+pub(crate) use destination::destination_exit;
+pub use destination::DestinationExit;
 pub use inspect::{
     build_snapshot_commands, detect_resource_conflicts, detect_resource_conflicts_for_update,
     KernelSnapshot, ResourceConflict, ResourceState, SnapshotCommands, SnapshotInput,

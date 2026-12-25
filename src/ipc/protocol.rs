@@ -1,6 +1,9 @@
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{PlanHash, RoutingPreview, RuntimeStatus};
+use crate::backend::{DestinationExit, PlanHash, RoutingPreview, RuntimeStatus};
 use crate::domain::{LaneId, Profile, ProfileId, RuleId};
 use crate::health::HealthReport;
 use crate::usage::{
@@ -64,6 +67,10 @@ pub enum DaemonRequest {
     /// Read-only: the local-network impact of a draft profile. Saves,
     /// arms and edits nothing.
     PreviewProfile(Profile),
+    /// Read-only: which connection new traffic to a site uses right now.
+    ExplainDestination {
+        host: String,
+    },
     SetRuleEnabled {
         profile_id: ProfileId,
         rule_id: RuleId,
@@ -125,6 +132,7 @@ pub enum DaemonResult {
     Profiles(Vec<Profile>),
     Applied(ApplyProfileResult),
     Preview(RoutingPreview),
+    Destination(DestinationReport),
     ApplicationLaunched(ApplicationLaunchResult),
     ApplicationProcessesAdopted(ApplicationAdoptionResult),
     OrphanedResourcesRecovered(OrphanRecoveryResult),
@@ -149,6 +157,64 @@ pub struct DaemonStatus {
 pub struct ApplyProfileResult {
     pub generation: u64,
     pub plan_hash: PlanHash,
+}
+
+/// How new connections to `host` leave under the applied policy, for every
+/// address the system or a connection's own DNS returned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationReport {
+    pub host: String,
+    /// False while routing is off: everything uses the system connection.
+    pub active: bool,
+    pub addresses: Vec<DestinationAddress>,
+    /// What each connection's own DNS answered; a connection that gave no
+    /// answer is left out.
+    pub dns: Vec<LaneAnswer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DestinationAddress {
+    pub address: IpAddr,
+    pub exit: DestinationExit,
+    /// The explicit rule that decided the exit.
+    pub rule_id: Option<RuleId>,
+    /// Returned by the system resolver now, not only by one connection's DNS.
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneAnswer {
+    pub lane_id: LaneId,
+    pub interface: String,
+    pub addresses: Vec<IpAddr>,
+}
+
+impl DestinationReport {
+    /// Two connections' DNS servers gave answers with nothing in common. That
+    /// can be ordinary load balancing or one of them filtering the name.
+    pub fn dns_differs(&self) -> bool {
+        let family = |answer: &LaneAnswer, v4: bool| {
+            answer
+                .addresses
+                .iter()
+                .copied()
+                .filter(|address| address.is_ipv4() == v4)
+                .collect::<BTreeSet<_>>()
+        };
+        [true, false].into_iter().any(|v4| {
+            let answers = self
+                .dns
+                .iter()
+                .map(|answer| family(answer, v4))
+                .filter(|addresses| !addresses.is_empty())
+                .collect::<Vec<_>>();
+            answers.iter().enumerate().any(|(index, one)| {
+                answers[index + 1..]
+                    .iter()
+                    .any(|other| one.is_disjoint(other))
+            })
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

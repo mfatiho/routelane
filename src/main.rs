@@ -182,7 +182,9 @@ async fn run_bridge(
                         let completed = delivery_sender.clone();
                         let epoch = connection_epoch;
                         let poll = matches!(request.request,
-                            DaemonRequest::GetUsage { .. } | DaemonRequest::ListEvents { .. });
+                            DaemonRequest::GetUsage { .. }
+                                | DaemonRequest::ListEvents { .. }
+                                | DaemonRequest::ExplainDestination { .. });
                         tokio::spawn(async move {
                             let result = deliver_request(&client, request, epoch, &sender, policy).await;
                             let _ = completed.send((epoch, result.is_err() && !poll)).await;
@@ -399,6 +401,8 @@ async fn send_with_timeout(
         | DaemonRequest::Subscribe
         | DaemonRequest::GetUsage { .. }
         | DaemonRequest::ListEvents { .. } => policy.request_timeout,
+        // Waits for DNS servers that may not answer.
+        DaemonRequest::ExplainDestination { .. } => policy.request_timeout * 4,
         _ => policy.mutation_timeout,
     };
     tokio::time::timeout(

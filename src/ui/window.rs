@@ -34,6 +34,7 @@ use crate::ui::rule_row::{create_compact_rule_row, CompactRuleRow, ReorderDirect
 use crate::ui::session::{same_profile, AfterSave, SaveState, UiSession};
 use crate::ui::settings::build_general_settings_dialog;
 use crate::ui::shell::{Section, Shell};
+use crate::ui::site_check::{open_site_check, SiteCheckActions};
 use crate::ui::tray::{spawn_tray, TrayCommand, TrayPresentation, APP_ICON_NAME};
 
 fn build_shortcuts_window(texts: Texts) -> gtk::ShortcutsWindow {
@@ -42,6 +43,7 @@ fn build_shortcuts_window(texts: Texts) -> gtk::ShortcutsWindow {
     let shortcuts = [
         ("&lt;Primary&gt;f", texts.ux.search),
         ("&lt;Primary&gt;n", texts.ux.shortcut_add),
+        ("&lt;Primary&gt;k", texts.site.menu),
         ("F5", texts.ux.refresh),
         ("&lt;Alt&gt;1...5", texts.ux.shortcut_sections),
         ("Escape", texts.ux.shortcut_cancel),
@@ -492,7 +494,45 @@ impl WindowUi {
         }
     }
 
+    fn open_site_check(self: &Rc<Self>) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let (ask, add_rule, reapply) = (
+            Rc::downgrade(self),
+            Rc::downgrade(self),
+            Rc::downgrade(self),
+        );
+        open_site_check(
+            &window,
+            self.texts,
+            self.profile.borrow().clone(),
+            SiteCheckActions {
+                ask: Rc::new(move |host, reply| {
+                    if let Some(ui) = ask.upgrade() {
+                        ui.controller.explain(host, reply);
+                    }
+                }),
+                add_rule: Rc::new(move |host| {
+                    if let Some(ui) = add_rule.upgrade() {
+                        ui.open_rule_for(None, &host);
+                    }
+                }),
+                reapply: Rc::new(move || {
+                    // Same condition as the Overview button.
+                    if let Some(ui) = reapply.upgrade().filter(|ui| ui.editable()) {
+                        ui.apply();
+                    }
+                }),
+            },
+        );
+    }
+
     fn open_rule(self: &Rc<Self>, editing: Option<RuleId>) {
+        self.open_rule_for(editing, "");
+    }
+
+    fn open_rule_for(self: &Rc<Self>, editing: Option<RuleId>, suggested: &str) {
         if !self.editable() {
             return;
         }
@@ -505,6 +545,7 @@ impl WindowUi {
             self.texts,
             self.profile.clone(),
             editing,
+            suggested,
             Rc::new(move |rule| weak.upgrade().is_some_and(|ui| ui.save_rule(rule))),
         );
     }
@@ -1151,6 +1192,7 @@ fn build_window_with_repository(
     header.pack_start(&shell.indicator.area);
     header.pack_start(&shell.primary);
     let menu = gtk::gio::Menu::new();
+    menu.append(Some(texts.site.menu), Some("win.check-site"));
     menu.append(Some(texts.ux.preferences), Some("win.preferences"));
     menu.append(
         Some(texts.ux.keyboard_shortcuts),
@@ -1543,6 +1585,15 @@ fn build_window_with_repository(
     });
     window.add_action(&add);
     app.set_accels_for_action("win.new", &["<Primary>n"]);
+    let check = gtk::gio::SimpleAction::new("check-site", None);
+    let weak = Rc::downgrade(&ui);
+    check.connect_activate(move |_, _| {
+        if let Some(ui) = weak.upgrade() {
+            ui.open_site_check();
+        }
+    });
+    window.add_action(&check);
+    app.set_accels_for_action("win.check-site", &["<Primary>k"]);
     let weak = Rc::downgrade(&ui);
     load_catalog(move |result| {
         if let Some(ui) = weak.upgrade() {
@@ -1718,6 +1769,115 @@ pub(crate) mod tests {
         );
     }
 
+    /// Ask, read the answer, and continue to a rule for the same site.
+    fn assert_site_check(
+        window: &adw::ApplicationWindow,
+        requests: &async_channel::Receiver<UiToDaemon>,
+        events: &async_channel::Sender<DaemonToUi>,
+        texts: Texts,
+    ) {
+        use routelane::backend::DestinationExit;
+        use routelane::ipc::{DestinationAddress, DestinationReport};
+        gtk::prelude::WidgetExt::activate_action(window, "win.check-site", None).unwrap();
+        drain();
+        let dialog = transient(window);
+        let label = |name: &str| {
+            find_named(dialog.upcast_ref(), name)
+                .unwrap()
+                .downcast::<gtk::Label>()
+                .unwrap()
+        };
+        let entry = find_named(dialog.upcast_ref(), "site-check-host")
+            .unwrap()
+            .downcast::<gtk::Entry>()
+            .unwrap();
+        let submit = dialog
+            .default_widget()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        submit.emit_clicked();
+        drain();
+        assert_eq!(label("form-feedback").text(), texts.site.invalid);
+        assert!(requests.try_recv().is_err());
+
+        entry.set_text("https://Files.Example.org/upload");
+        submit.emit_clicked();
+        drain();
+        assert!(!submit.is_sensitive());
+        let Ok(UiToDaemon::Request(request)) = requests.try_recv() else {
+            panic!("the dialog asks the daemon");
+        };
+        assert_eq!(
+            request.request,
+            DaemonRequest::ExplainDestination {
+                host: "files.example.org".into()
+            }
+        );
+        let address = |address: &str| DestinationAddress {
+            address: address.parse().unwrap(),
+            exit: DestinationExit::System,
+            rule_id: None,
+            current: true,
+        };
+        events
+            .try_send(DaemonToUi::Response {
+                epoch: 1,
+                response: routelane::ipc::DaemonResponse::success(
+                    request.request_id,
+                    DaemonResult::Destination(DestinationReport {
+                        host: "files.example.org".into(),
+                        active: true,
+                        addresses: vec![address("192.0.2.1"), address("2001:db8::1")],
+                        dns: [("eth0", "192.0.2.1"), ("wwan0", "198.51.100.1")]
+                            .map(|(interface, answer)| routelane::ipc::LaneAnswer {
+                                lane_id: interface.into(),
+                                interface: interface.into(),
+                                addresses: vec![answer.parse().unwrap()],
+                            })
+                            .into(),
+                    }),
+                ),
+            })
+            .unwrap();
+        wait_for(|| submit.is_sensitive());
+        drain();
+        assert_eq!(label("site-check-title").text(), texts.site.title_system);
+        assert_eq!(label("site-check-detail").text(), texts.site.no_rule);
+        screenshot(&dialog, "site-check.png");
+        // The note below the answer never runs into the address card.
+        let result = find_named(dialog.upcast_ref(), "site-check-result").unwrap();
+        let note = result.next_sibling().unwrap();
+        let list = result.last_child().unwrap();
+        wait_for(|| list.height() > 0);
+        let (_, list_top) = list.translate_coordinates(&dialog, 0.0, 0.0).unwrap();
+        let (_, note_top) = note.translate_coordinates(&dialog, 0.0, 0.0).unwrap();
+        assert!(list_top + f64::from(list.height()) <= note_top);
+        // The answer and its next step fit without scrolling.
+        let next = find_named(dialog.upcast_ref(), "site-check-next").unwrap();
+        wait_for(|| next.height() > 0);
+        let (_, top) = next.translate_coordinates(&dialog, 0.0, 0.0).unwrap();
+        assert!(top + f64::from(next.height()) < f64::from(dialog.height()));
+        find_named(dialog.upcast_ref(), "site-check-next")
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        drain();
+        let editor = transient(window);
+        let target = find_named(editor.upcast_ref(), "rule-target")
+            .unwrap()
+            .downcast::<gtk::Entry>()
+            .unwrap();
+        assert_eq!(target.text(), "files.example.org");
+        escape(&editor);
+        drain();
+        assert!(
+            requests.try_recv().is_err(),
+            "checking a site changes nothing"
+        );
+    }
+
     fn assert_main_menu_and_dialogs(window: &adw::ApplicationWindow, texts: Texts) {
         let menu = find_named(window.upcast_ref(), "main-menu")
             .unwrap()
@@ -1727,8 +1887,9 @@ pub(crate) mod tests {
         assert_eq!(menu.icon_name().as_deref(), Some("open-menu-symbolic"));
         assert_eq!(menu.tooltip_text().as_deref(), Some(texts.ux.main_menu));
         let model = menu.menu_model().unwrap();
-        assert_eq!(model.n_items(), 3);
+        assert_eq!(model.n_items(), 4);
         for (index, (label, action)) in [
+            (texts.site.menu, "win.check-site"),
             (texts.ux.preferences, "win.preferences"),
             (texts.ux.keyboard_shortcuts, "win.show-help-overlay"),
             (texts.ux.about_routelane, "win.about"),
@@ -1757,6 +1918,7 @@ pub(crate) mod tests {
         for (action, accelerator) in [
             ("win.preferences", "<Primary>comma"),
             ("win.show-help-overlay", "<Primary>question"),
+            ("win.check-site", "<Primary>k"),
             ("win.refresh", "F5"),
             ("win.section('rules')", "<Alt>2"),
             ("win.section('events')", "<Alt>5"),
@@ -1818,6 +1980,7 @@ pub(crate) mod tests {
             [
                 ("<Primary>f", texts.ux.search),
                 ("<Primary>n", texts.ux.shortcut_add),
+                ("<Primary>k", texts.site.menu),
                 ("F5", texts.ux.refresh),
                 ("<Alt>1...5", texts.ux.shortcut_sections),
                 ("Escape", texts.ux.shortcut_cancel),
@@ -2231,6 +2394,7 @@ pub(crate) mod tests {
             texts,
             Rc::new(RefCell::new(empty_default_profile())),
             None,
+            "",
             Rc::new(move |rule| {
                 output.borrow_mut().push(rule);
                 true
@@ -2271,6 +2435,7 @@ pub(crate) mod tests {
             texts,
             Rc::new(RefCell::new(existing)),
             None,
+            "",
             Rc::new(move |rule| {
                 output.borrow_mut().push(rule);
                 true
@@ -2317,6 +2482,7 @@ pub(crate) mod tests {
         );
         assert!(!dialog.is_visible());
         assert!(requests.try_recv().is_err());
+        assert_site_check(&window, &requests, &events, texts);
         let sample = Rule {
             id: "plain-label".into(),
             enabled: true,

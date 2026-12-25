@@ -2,11 +2,13 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-use routelane::backend::{RoutingPreview, RoutingWarning};
+use routelane::backend::{DestinationExit, RoutingPreview, RoutingWarning};
 use routelane::config::{load_config_file, ConfigV4};
 use routelane::doctor::{any_failed, render_text, run_checks, SystemProbe};
 use routelane::domain::{validate_profile, Profile, UnmatchedTraffic};
-use routelane::ipc::{socket_path, DaemonClient, DaemonEnvelope, DaemonRequest, DaemonResult};
+use routelane::ipc::{
+    socket_path, DaemonClient, DaemonEnvelope, DaemonRequest, DaemonResult, DestinationReport,
+};
 
 const EXIT_USAGE: i32 = 2;
 const EXIT_CONFIG: i32 = 3;
@@ -20,7 +22,7 @@ const ACKNOWLEDGE: &str = "--acknowledge-routing-impact";
 const LISTED_WARNINGS: usize = 3;
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ERROR_CHARS: usize = 768;
-const USAGE: &str = "Usage:\n  routelanectl status [--json]\n  routelanectl apply-profile <config.json> [--profile <id-or-name>] [--acknowledge-routing-impact]\n  routelanectl deactivate\n  routelanectl doctor [--json]";
+const USAGE: &str = "Usage:\n  routelanectl status [--json]\n  routelanectl apply-profile <config.json> [--profile <id-or-name>] [--acknowledge-routing-impact]\n  routelanectl explain <site> [--json]\n  routelanectl deactivate\n  routelanectl doctor [--json]";
 
 #[tokio::main]
 async fn main() {
@@ -184,6 +186,8 @@ enum OutputFormat {
     StatusJson,
     Applied,
     Deactivated,
+    DestinationText,
+    DestinationJson,
 }
 
 enum Command {
@@ -223,6 +227,17 @@ fn parse_command(args: &[String]) -> Result<Command, CliError> {
                 selector,
                 acknowledged,
             })
+        }
+        [command, host, options @ ..] if command == "explain" && !host.starts_with('-') => {
+            let output = match options {
+                [] => OutputFormat::DestinationText,
+                [option] if option == "--json" => OutputFormat::DestinationJson,
+                _ => return Err(CliError::usage()),
+            };
+            Ok(Command::Request(
+                DaemonRequest::ExplainDestination { host: host.clone() },
+                output,
+            ))
         }
         [command] if command == "deactivate" => Ok(Command::Request(
             DaemonRequest::Deactivate,
@@ -333,9 +348,55 @@ fn format_result(result: DaemonResult, output: OutputFormat) -> Result<String, C
         (OutputFormat::Applied, DaemonResult::Applied(result)) => {
             Ok(format!("applied generation={}", result.generation))
         }
+        (OutputFormat::DestinationText, DaemonResult::Destination(report)) => {
+            Ok(destination_text(&report))
+        }
+        (OutputFormat::DestinationJson, DaemonResult::Destination(report)) => {
+            serde_json::to_string(&report)
+                .map_err(|error| CliError::daemon(format!("IPC_JSON_ENCODE_FAILED: {error}")))
+        }
         (OutputFormat::Deactivated, DaemonResult::Deactivated) => Ok("deactivated".to_owned()),
         _ => Err(CliError::daemon(INVALID_RESPONSE)),
     }
+}
+
+fn destination_text(report: &DestinationReport) -> String {
+    let mut lines = vec![format!(
+        "{} routing={}",
+        report.host,
+        if report.active { "active" } else { "inactive" }
+    )];
+    for address in &report.addresses {
+        let exit = match &address.exit {
+            DestinationExit::Lane { interface, .. } => interface.as_str(),
+            DestinationExit::System => "system",
+            DestinationExit::Local => "local",
+            DestinationExit::Blocked => "blocked",
+        };
+        let rule = address.rule_id.as_ref().map_or("-", |id| id.as_str());
+        let source = if address.current {
+            ""
+        } else {
+            " (not in the current system answer)"
+        };
+        lines.push(format!(
+            "{} exit={exit} rule={rule}{source}",
+            address.address
+        ));
+    }
+    if report.dns_differs() {
+        lines.push("note=the connections' DNS servers give different answers:".to_owned());
+        for answer in &report.dns {
+            let addresses = answer
+                .addresses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            lines.push(format!("dns {}: {}", answer.interface, addresses.join(" ")));
+        }
+    }
+    lines.push("note=application rules and site reachability are not checked".to_owned());
+    lines.join("\n")
 }
 
 /// Preferred and effective exit per family. The effective exit is chosen

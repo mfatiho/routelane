@@ -8,6 +8,7 @@ pub struct Form {
     pub dialog: adw::Window,
     pub fields: gtk::Box,
     pub submit: gtk::Button,
+    pub cancel: gtk::Button,
     pub feedback: gtk::Label,
     submitting: Rc<Cell<bool>>,
 }
@@ -106,6 +107,7 @@ impl Form {
             dialog,
             fields,
             submit,
+            cancel,
             feedback,
             submitting: Rc::new(Cell::new(false)),
         }
@@ -167,6 +169,12 @@ impl Form {
         self.submit.set_sensitive(false);
         true
     }
+    /// The form stays open after a successful submit.
+    pub fn finish_submit(&self) {
+        self.submitting.set(false);
+        self.submit.set_sensitive(true);
+        self.feedback.set_visible(false);
+    }
     pub fn disconnect_on_close(&self, handler: glib::SignalHandlerId) {
         let button = self.submit.downgrade();
         let handler = std::cell::RefCell::new(Some(handler));
@@ -178,8 +186,7 @@ impl Form {
         });
     }
     pub fn error(&self, message: &str, focus: &impl IsA<gtk::Widget>) {
-        self.submitting.set(false);
-        self.submit.set_sensitive(true);
+        self.finish_submit();
         self.feedback.set_label(message);
         self.feedback.set_visible(true);
         focus.grab_focus();

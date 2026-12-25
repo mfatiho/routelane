@@ -35,19 +35,7 @@ pub fn parse_rule_target(input: &str) -> Result<RuleTarget, TargetInputError> {
         return Ok(RuleTarget::Cidr(network.trunc()));
     }
     let domain = value.strip_suffix('.').unwrap_or(value);
-    if domain.len() > 253
-        || domain.is_empty()
-        || domain.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        || domain.split('.').any(|label| {
-            label.is_empty()
-                || label.len() > 63
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-    {
+    if !routelane::domain::is_domain_name(domain) {
         return Err(TargetInputError::Invalid);
     }
     Ok(RuleTarget::Domain(domain.to_ascii_lowercase()))
@@ -171,11 +159,13 @@ fn lane_missing(action: u32, lane_count: usize) -> bool {
     action == 0 && lane_count == 0
 }
 
+/// `suggested` fills in the target of a new rule.
 pub fn open_rule_editor(
     parent: &adw::ApplicationWindow,
     texts: Texts,
     profile: Rc<RefCell<Profile>>,
     editing: Option<RuleId>,
+    suggested: &str,
     on_save: Rc<dyn Fn(Rule) -> bool>,
 ) {
     let original = editing.as_ref().and_then(|id| {
@@ -202,7 +192,7 @@ pub fn open_rule_editor(
             &original
                 .as_ref()
                 .map(|rule| target_text(&rule.target))
-                .unwrap_or_default(),
+                .unwrap_or_else(|| suggested.to_owned()),
         )
         .build();
     target.set_widget_name("rule-target");

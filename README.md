@@ -247,6 +247,15 @@ in `PreserveSystem`; edit or disable the rule if that is unintended. The
 preview describes local policy only; it does not prove a site or lab is
 reachable.
 
+**Check a site** (Rules page, main menu, Ctrl+K, or `routelanectl explain`)
+answers which connection new traffic to a site name, address or pasted URL
+uses, which rule decides it, and whether the connections' DNS servers give
+different answers. The read-only `ExplainDestination` request evaluates the
+applied plan in kernel rule order; it sends no traffic to the site, only DNS
+lookups. Per-connection answers need systemd-resolved. Application rules
+depend on the program and are not part of the answer, and the result does not
+show that the site loads.
+
 `ApplyPreviewed` consumes a matching snapshot (up to eight recent previews,
 120 seconds each). Changing a live rule, including disabling it, uses the
 same flow. The daemon checks the profile and local impact before activation;
@@ -478,6 +487,8 @@ routelanectl doctor --json
 routelanectl apply-profile ./profile.json
 routelanectl apply-profile ./config.json --profile Work
 routelanectl apply-profile ./config.json --profile Work --acknowledge-routing-impact
+routelanectl explain chatgpt.com
+routelanectl explain https://chatgpt.com/ --json
 routelanectl deactivate
 ```
 
