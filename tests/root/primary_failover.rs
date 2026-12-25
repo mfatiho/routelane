@@ -134,8 +134,17 @@ fn a_quota_stop_cuts_one_connection_until_it_is_released() {
                 "shared",
             );
         }
+        provision_lane_a_ipv6(names);
+        install_observer(
+            &names.gateways[0],
+            &format!("ip6 daddr {V6_A_TARGET}"),
+            "shared6",
+        );
         vec![
-            EchoServer::spawn(&names.sinks[0], &["198.51.100.77:7000"]),
+            EchoServer::spawn(
+                &names.sinks[0],
+                &["198.51.100.77:7000", "[2001:db8:fffa::10]:7000"],
+            ),
             EchoServer::spawn(&names.sinks[2], &["198.51.100.77:7000"]),
             EchoServer::spawn(&names.gateways[0], &["10.10.1.1:7000"]),
         ]
@@ -635,8 +644,8 @@ fn automatic_addresses(names: &RunNames, routing: &mut Routing) {
     routing.cleanup();
 }
 
-/// A stopped primary sends nothing to the internet, not even for an open
-/// session, and nothing of it moves to the backup. Its own network stays
+/// A stopped primary sends nothing to the internet, IPv4 or IPv6, not even
+/// for an open session or a virtual machine, and nothing moves to the backup. Its own network stays
 /// reachable, a failover does not open it, and a release does.
 fn quota_stop(names: &RunNames, routing: &mut Routing) {
     use routelane::backend::{StopRequest, RUNTIME_PROTOCOL_VERSION};
@@ -669,6 +678,45 @@ fn quota_stop(names: &RunNames, routing: &mut Routing) {
         "metric",
         "200",
     ]);
+    run_ip([
+        "-6",
+        "route",
+        "replace",
+        "default",
+        "via",
+        "2001:db8:1::1",
+        "dev",
+        &primary,
+        "metric",
+        "100",
+    ]);
+    // The client forwards for the lab, as a host does for its machines.
+    checked_output(
+        Command::new("/usr/sbin/sysctl").args(["-q", "-w", "net.ipv4.ip_forward=1"]),
+        "forward for the lab",
+    );
+    // Its machines use the metered connection; the system default is lane B.
+    run_ip([
+        "route",
+        "add",
+        "default",
+        "via",
+        "10.10.1.1",
+        "dev",
+        &primary,
+        "table",
+        "100",
+    ]);
+    run_ip([
+        "rule",
+        "add",
+        "priority",
+        "9000",
+        "iif",
+        &names.client_lab_interface,
+        "lookup",
+        "100",
+    ]);
     let mut activation = runtime_activation(names);
     activation
         .profile
@@ -700,18 +748,44 @@ fn quota_stop(names: &RunNames, routing: &mut Routing) {
 
     let mut session = tcp_connect(SHARED_TARGET).expect("session over the primary");
     assert_echo(&tcp_exchange(&mut session, "open"), 0, "open");
-    let sent = || [0, 2].map(|lane| gateway_counter(names, lane, "shared"));
+    let mut session6 = tcp_connect(V6_A_TARGET).expect("IPv6 session over the primary");
+    assert_eq!(
+        tcp_exchange(&mut session6, "open"),
+        "peer=2001:db8:1::2 open"
+    );
+    let sent = || {
+        [(0, "shared"), (0, "shared6"), (2, "shared")]
+            .map(|(lane, comment)| gateway_counter(names, lane, comment))
+    };
+    let forward = || {
+        send_from_namespace(
+            &names.lab,
+            &format!("10.65.201.60:0>{SHARED_TARGET}:{ECHO_PORT}"),
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let before = sent();
+    forward();
+    assert_eq!(
+        sent(),
+        [before[0] + 1, before[1], before[2]],
+        "the lab uses the primary before the stop"
+    );
 
     let stopped = helper.ok(stop(&armed["status"]["generation"], &[LANE_IDS[0]], 2_000));
     assert_eq!(stopped["stopped"], json!([LANE_IDS[0]]), "{stopped}");
     assert_eq!(stopped["phase"], "Armed", "{stopped}");
     let before = sent();
     // The write may succeed locally; no answer can come back.
-    let _ = writeln!(session, "stopped");
-    let mut line = String::new();
-    let answer = BufReader::new(session.try_clone().unwrap()).read_line(&mut line);
-    assert!(!matches!(answer, Ok(length) if length > 0), "{line:?}");
+    for stream in [&mut session, &mut session6] {
+        let _ = writeln!(stream, "stopped");
+        let mut line = String::new();
+        let answer = BufReader::new(stream.try_clone().unwrap()).read_line(&mut line);
+        assert!(!matches!(answer, Ok(length) if length > 0), "{line:?}");
+    }
     assert!(tcp_connect(SHARED_TARGET).is_err(), "no new connection");
+    assert!(tcp_connect(V6_A_TARGET).is_err(), "no new IPv6 connection");
+    forward();
     assert!(udp_exchange(SHARED_TARGET, "stopped").is_none());
     assert_eq!(sent(), before, "nothing left, and nothing moved");
     assert_echo(
@@ -745,7 +819,7 @@ fn quota_stop(names: &RunNames, routing: &mut Routing) {
     let mut fresh = tcp_connect(SHARED_TARGET).expect("open again");
     assert_echo(&tcp_exchange(&mut fresh, "fresh"), 0, "fresh");
     eprintln!("evidence: primary/backup packets {:?}", sent());
-    drop((fresh, session));
+    drop((fresh, session, session6));
     routing.cleanup();
 }
 
