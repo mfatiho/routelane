@@ -2,7 +2,19 @@
 
 Güncelleme: 25 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
-## En son kayıt — site adını yalnız kuralın bağlantısına sorma (25 Aralık 2026)
+## En son kayıt — VM denemesi: DNS, otomatik adresler, güvenlik düzeltmeleri (25 Aralık 2026)
+
+- **Ortam:** Kullanıcının onayladığı tek kullanımlık `routelane-test-u2404-20261225` (Ubuntu 24.04.5 x86_64, çekirdek 6.8.0-155, systemd 255, nft 1.0.9, polkit 124); iş bitince silindi. Kod `197562c`; dosyaların sha256 değerleri VM içinde doğrulandı. Diğer VM'lere ve host ağına dokunulmadı.
+- **DNS (`tests/root/rule_dns_acceptance.sh`) PASS:** gerçek systemd-resolved ve kurulu helper servisi. `PreserveSystem` ve `UsePrimary` altında site adını yalnız kuralın bağlantısı gördü; diğer adlar ve şirket alan adı değişmedi; `kill -9` sonrası adlar korundu; temizlik alan adı listelerini geri getirdi.
+- **NetworkManager 1.46 ölçümü:** bağlantı yeniden kurulunca, diğer bağlantı kapanıp açılınca ve kablo geri gelince adlar yaklaşık 0,2–0,3 saniye eksik kaldı (her durum bir kez ölçüldü). Çekirdek olayı üretmeyen silmede geri ekleme 60 saniye sürdü.
+- **Kullanıcı akışı PASS:** normal kullanıcı, daemon ve `routelanectl`: onaysız uygulama reddedildi; daemon'un sorgusu, programın sorgusu ve `explain` yalnız kuralın bağlantısına gitti; kapatınca adlar silindi.
+- **Sistem veri yolu ve yükseltme PASS:** yabancı kullanıcının etkinleştirme, adres ekleme ve temizleme çağrıları reddedildi, `Inspect` kuralları göstermedi; etkinken paket yükseltmesi durumu korudu.
+- **Çekirdek paketi:** standart ve strict RPF, ikisi de 29 geçti, 0 başarısız. Otomatik adres ekleme sırasında 0 UDP kaybı.
+- **NOT VERIFIED:** Debian, Fedora, diğer Ubuntu sürümleri, aarch64, etkileşimli Polkit penceresi, gerçek GNOME'da arayüz/tepsi, gerçek VINN cihazı. Bağımsız inceleme yapılmadı. Bölüm 8'deki açık riskler sürüyor.
+- **Paket:** `dist/routelane_0.1.3_amd64.5AiQWk.deb` (`197562c`); denenen dosyanın aynısı. Günlükler yerelde `.superpowers/sdd/2026-12-25-rule-dns/vm/`.
+- **Sonraki adım:** kota koruması (tasarım ve kullanıcı onayı).
+
+## Önceki kayıt — site adını yalnız kuralın bağlantısına sorma (25 Aralık 2026)
 
 - **Onay:** Kullanıcı 1. yaklaşımı ve dar DNS istisnasını onayladı. `AGENTS.md` ve `CLAUDE.md` istisnayı sınırlarıyla yazıyor.
 - **Yapılan:** `routing.rule_dns` (varsayılan kapalı; config 4, IPC 5, runtime 3, journal 3 değişmedi). Root helper, yetkili profildeki kurallı site adlarını kuralın bağlantısına systemd-resolved'da route-only ad olarak ekler; makbuz `/run/routelane/rule-dns.json`. Çekirdek olayında ve 60 saniyede bir denetler. Etkinleştirmede ad yazılamazsa politika değişmez; yedeğe geçiş DNS'e bağlı değildir. Daemon adları aynı bağlantıdan çözer. Arayüzde anahtar, etkinleştirme açıklaması ve uyarı; `routelanectl status` satırı var.

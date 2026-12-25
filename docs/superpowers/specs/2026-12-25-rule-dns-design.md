@@ -1,8 +1,9 @@
 # DNS of routed sites through the rule's own connection
 
 Date: 25 Dec 2026. Status: **approach 1 and its DNS exception approved by the
-user; implemented**. Not yet run against a real systemd-resolved: that needs an
-approved disposable VM (`tests/root/rule_dns_acceptance.sh`).
+user; implemented**. Verified against a real systemd-resolved on Ubuntu 24.04
+x86_64 in a disposable VM (`tests/root/rule_dns_acceptance.sh`); other
+distributions are NOT VERIFIED.
 
 Settled while implementing: the receipt is a file of its own beside the kernel
 journal; the daemon asks the rule's connection directly, so names need not be
