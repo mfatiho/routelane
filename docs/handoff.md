@@ -17,7 +17,7 @@ Tasarım: `docs/superpowers/specs/2026-12-25-quota-stop-design.md` (1. yaklaşı
   - **Sistem veri yolu PASS:** yeni paketle ve önceki paketten (`197562c`) etkinken yükseltmeyle.
 - **NOT VERIFIED:** Debian, Fedora, diğer Ubuntu sürümleri, aarch64, etkileşimli Polkit penceresi, gerçek GNOME'da arayüz/tepsi, gerçek VINN cihazı, yönlendirilen IPv6. Gerçek saatte dönem yenilenmesi yalnız sahte saatle sınandı. Bağımsız inceleme yapılmadı.
 - **Bilinen sınırlar:** Yönlendirme veya daemon kapalıyken çalışmaz; ölçüm aralığı ve yoldaki paketler kadar aşabilir; başka bir değişikliğin parola penceresi açıkken durdurma onu bekler.
-- **Paket:** `dist/routelane_0.1.3_amd64.hXvimW.deb`; denenen dosyanın aynısı. Sürüm numarası öncekiyle aynı olduğundan `--reinstall` gerekir. Günlükler yerelde `.superpowers/sdd/2026-12-25-quota-stop/vm/`.
+- **Paket:** `dist/routelane_0.1.4_amd64.8z0J0S.deb` (sha256 `b1424afa…`). VM'de denenen `dist/routelane_0.1.3_amd64.hXvimW.deb` ile arasındaki tek kaynak farkı sürüm numarasıdır; 0.1.4 dosyasının kendisi VM'de çalıştırılmadı. Yerel denetimler 0.1.4 ile yeniden geçti (785 geçti, 0 başarısız, 5 atlandı). Günlükler yerelde `.superpowers/sdd/2026-12-25-quota-stop/vm/`.
 - **Sonraki adım:** Kullanıcının kurup gerçek VINN ile denemesi.
 
 ## Önceki kayıt — VM denemesi: DNS, otomatik adresler, güvenlik düzeltmeleri (25 Aralık 2026)
