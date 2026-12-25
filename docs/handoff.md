@@ -2,7 +2,14 @@
 
 Güncelleme: 25 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
-## En son kayıt — güvenlik incelemesi ve kalıcı kurallar (25 Aralık 2026)
+## En son kayıt — DNS sızıntısı tasarımı (25 Aralık 2026)
+
+- **Bulgu:** Canlı makinede, kuralı VINN olan 24 adın 22'sinin DNS yanıtı Ethernet'ten geldi. VINN hattının “Bağlantı kesilirse” ayarı “Ana bağlantıyı kullan” ve yedeği Ethernet; kesintide trafik de Ethernet'e geçer.
+- **Tasarım taslağı:** `docs/superpowers/specs/2026-12-25-rule-dns-design.md`. Kullanıcı onayı bekliyor; kod yazılmadı. “Sistem DNS'ine dokunma” değişmezine dar bir istisna ister; onaysız uygulanamaz.
+- **Bekleyen ayrı onay:** güvenlik düzeltmeleri ve otomatik adresler için tek kullanımlık VM.
+- **Sonraki adım:** Onaylanırsa uygulama planı ve önce başarısız olan testler. Ardından kota koruması.
+
+## Önceki kayıt — güvenlik incelemesi ve kalıcı kurallar (25 Aralık 2026)
 
 Kapsam: root helper'ın bütün D-Bus yöntemleri ve çağıranları, günlük ve yapılandırma dosyaları, süreç devralma, kullanıcı soketi, dışarıdan gelen metinler, servis/paket dosyaları, bağımlılıklar. Bağımsız inceleme yapılmadı; bu kayıt “hiç açık kalmadı” anlamına gelmez.
 
