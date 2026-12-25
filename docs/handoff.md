@@ -11,9 +11,14 @@ Tasarım: `docs/superpowers/specs/2026-12-25-quota-stop-design.md` (1. yaklaşı
 - **Ölçüm:** Durdurma noktasına 4 GB kala veya bir değişiklik başarısızsa 2 saniyede bir, yoksa 30 saniyede bir.
 - **Sürümler:** Yapılandırma 4, IPC 5, helper protokolü 3, günlük 3 aynı; kullanılmayan alanlar yazılmaz.
 - **Yerel doğrulama:** `cargo test --all-targets` 785 geçti, 0 başarısız, 5 atlandı; izole GTK (kota penceresi ve “Bu dönem yine de kullan” düğmesi dahil), biçim ve iki özellik kümesinde Clippy geçti. Üç helper koruması bir kopyada bilerek bozuldu, testler üçünü de yakaladı. Helper kodunun testleri koddan sonra yazıldı. Bağımlılıklar değişmedi; RustSec karşılaştırmasında bilinen açık yok, 5 bilgi notu sürüyor.
-- **NOT VERIFIED:** Gerçek çekirdekte hiçbir durdurma denenmedi. `a_quota_stop_cuts_one_connection_until_it_is_released` yazıldı ve derlendi, çalıştırılmadı; yönlendirilen (sanal makine) trafiğini ve IPv6'yı kapsamaz. Gerçek D-Bus/Polkit, kurulu daemon ve gerçek VINN cihazı da denenmedi. Bağımsız inceleme yapılmadı.
+- **VM kanıtı:** Kullanıcının onayladığı tek kullanımlık `routelane-test-u2404-20261225q` (Ubuntu 24.04.5 x86_64, çekirdek 6.8.0-155, nft 1.0.9, systemd 255, polkit 124); iş bitince silindi. Kod `6283eaf`; dosyaların sha256 değerleri VM içinde doğrulandı.
+  - **Çekirdek paketi:** standart ve strict RPF, ikisi de 30 geçti, 0 başarısız. Yeni senaryo açık IPv4 ve IPv6 oturumunun, yeni bağlantıların ve yönlendirilen (sanal makine) IPv4 paketinin durduğunu, diğer bağlantıya geçmediğini, yedeğe geçişin durdurmayı açmadığını ve kaldırınca açıldığını gösterir.
+  - **Kullanıcı akışı (`tests/root/quota_stop_acceptance.sh`) PASS:** kurulu paket, gerçek daemon, D-Bus ve Polkit. İzin geri çekildikten sonra 100 Mbit/s indirme 190 MB noktasından 11–12 MB sonra durdu (3 deneme); kuralsız trafik de durdu; `kill -9` ve daemon yeniden başlatması durdurmayı açmadı; kota değişikliği ve “yine de kullan” yaklaşık 1–1,5 saniyede etkili oldu.
+  - **Sistem veri yolu PASS:** yeni paketle ve önceki paketten (`197562c`) etkinken yükseltmeyle.
+- **NOT VERIFIED:** Debian, Fedora, diğer Ubuntu sürümleri, aarch64, etkileşimli Polkit penceresi, gerçek GNOME'da arayüz/tepsi, gerçek VINN cihazı, yönlendirilen IPv6. Gerçek saatte dönem yenilenmesi yalnız sahte saatle sınandı. Bağımsız inceleme yapılmadı.
 - **Bilinen sınırlar:** Yönlendirme veya daemon kapalıyken çalışmaz; ölçüm aralığı ve yoldaki paketler kadar aşabilir; başka bir değişikliğin parola penceresi açıkken durdurma onu bekler.
-- **Sonraki adım:** Kullanıcı ayrıca onaylarsa yeni bir tek kullanımlık `routelane-test-*` VM'de bu senaryo ve mevcut kök testleri; geçmeden paket vermeyin.
+- **Paket:** `dist/routelane_0.1.3_amd64.hXvimW.deb`; denenen dosyanın aynısı. Sürüm numarası öncekiyle aynı olduğundan `--reinstall` gerekir. Günlükler yerelde `.superpowers/sdd/2026-12-25-quota-stop/vm/`.
+- **Sonraki adım:** Kullanıcının kurup gerçek VINN ile denemesi.
 
 ## Önceki kayıt — VM denemesi: DNS, otomatik adresler, güvenlik düzeltmeleri (25 Aralık 2026)
 
