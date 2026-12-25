@@ -23,6 +23,10 @@ pub struct RoutingPolicy {
     /// keep their exact serialized identity.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub automatic_addresses: bool,
+    /// Asks for the address of a site that has a route rule only on the
+    /// connection of that rule. Omitted while off, like `automatic_addresses`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rule_dns: bool,
 }
 
 impl Default for RoutingPolicy {
@@ -33,6 +37,7 @@ impl Default for RoutingPolicy {
             backups: Vec::new(),
             automatic_failover: true,
             automatic_addresses: false,
+            rule_dns: false,
         }
     }
 }
@@ -65,5 +70,29 @@ impl RoutingPolicy {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Journals and grants name a policy by its serialized form.
+    #[test]
+    fn an_option_that_is_off_leaves_no_trace_in_the_policy() {
+        let mut policy = RoutingPolicy::default();
+        let json = serde_json::to_string(&policy).unwrap();
+        assert!(!json.contains("rule_dns") && !json.contains("automatic_addresses"));
+        assert_eq!(
+            serde_json::from_str::<RoutingPolicy>(&json).unwrap(),
+            policy
+        );
+        policy.rule_dns = true;
+        let json = serde_json::to_string(&policy).unwrap();
+        assert!(json.contains("\"rule_dns\":true"));
+        assert_eq!(
+            serde_json::from_str::<RoutingPolicy>(&json).unwrap(),
+            policy
+        );
     }
 }

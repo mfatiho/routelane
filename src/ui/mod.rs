@@ -1,6 +1,5 @@
 pub mod application_editor;
 pub mod application_row;
-pub mod automatic_addresses;
 pub mod charts;
 pub mod confirm;
 pub mod connections;
@@ -18,6 +17,7 @@ pub mod session;
 pub mod settings;
 pub mod shell;
 pub mod site_check;
+pub mod site_options;
 pub mod style;
 pub mod system_primary;
 pub mod tray;

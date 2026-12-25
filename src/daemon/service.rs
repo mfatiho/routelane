@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::IpAddr;
@@ -14,15 +15,20 @@ use tokio::sync::{broadcast, Mutex};
 use crate::application::{is_sandbox_launcher, matching_processes, RunningProcess};
 use crate::backend::{
     check_application_blocks, destination_exit, is_public_address, policy_hash, routing_preview,
-    AddressExtension, AddressExtensionResponse, AppliedKernelState, ApplyResponse, CleanupResponse,
-    DestinationExit, InspectResponse, KernelPlan, OrphanRecoveryResponse, PlanError, PlanHash,
-    ResolutionSnapshot, RestoreResponse, RoutingPreview, RuntimeActivation, RuntimeApplyResponse,
-    RuntimePhase, RuntimeStatus, TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
+    rule_connection, AddressExtension, AddressExtensionResponse, AppliedKernelState, ApplyResponse,
+    CleanupResponse, DestinationExit, InspectResponse, KernelPlan, OrphanRecoveryResponse,
+    PlanError, PlanHash, PrimarySelector, ResolutionSnapshot, RestoreResponse, RoutingPreview,
+    RuntimeActivation, RuntimeApplyResponse, RuntimePhase, RuntimeStatus, TopologySnapshot,
+    RUNTIME_PROTOCOL_VERSION,
 };
-use crate::dns::{periodic::resolve_domain, resolved::interface_answers};
+use crate::dns::{
+    links,
+    periodic::resolve_domain,
+    resolved::{answer_through, interface_answers},
+};
 use crate::domain::{
-    normalize_lane_names, parse_host, validate_profile, HealthState, Lane, Profile, ProfileId,
-    RuleId, RuleSource, RuleTarget,
+    normalize_lane_names, parse_host, validate_profile, HealthState, Lane, LaneId, Profile,
+    ProfileId, RuleId, RuleSource, RuleTarget,
 };
 use crate::health::{
     evaluate_health, kernel_resources_match_plan, Diagnostic, DiagnosticCode, DiagnosticSubject,
@@ -133,6 +139,14 @@ pub trait TopologyProvider: Send + Sync {
 #[async_trait]
 pub trait ResolutionProvider: Send + Sync {
     async fn snapshot(&self, profile: &Profile) -> Result<ResolutionSnapshot, DaemonError>;
+    /// `snapshot`, but asks the interface given for a rule and nobody else.
+    async fn snapshot_through(
+        &self,
+        profile: &Profile,
+        _connections: &BTreeMap<RuleId, String>,
+    ) -> Result<ResolutionSnapshot, DaemonError> {
+        self.snapshot(profile).await
+    }
     /// What a program on this computer is told for `host` right now.
     async fn host_answers(&self, _host: &str) -> Result<Vec<IpAddr>, DaemonError> {
         Err(DaemonError::resolution("host lookups are unavailable"))
@@ -652,7 +666,7 @@ where
         validate_profile(&profile)
             .map_err(|error| DaemonError::validation(format!("{error:?}")))?;
         self.require_helper_protocol().await?;
-        let answers = self.resolutions.snapshot(&profile).await?;
+        let answers = self.resolve_sites(&profile).await?;
         let resolutions = self.with_observed_answers(&profile, answers).await;
         // Refuse here what the helper would refuse after authorization.
         if let Err(PlanError::ApplicationBlockConflict { steering, block }) =
@@ -678,6 +692,47 @@ where
             resolutions,
         });
         Ok(preview)
+    }
+
+    /// The addresses of every site rule. A profile with `rule_dns` has each
+    /// site asked only on the connection of its rule while that is up.
+    async fn resolve_sites(&self, profile: &Profile) -> Result<ResolutionSnapshot, DaemonError> {
+        if !profile.routing.rule_dns {
+            return self.resolutions.snapshot(profile).await;
+        }
+        let topology = self.topology.snapshot(profile).await?;
+        let decision = PrimarySelector::new(profile, &topology).update(
+            &profile.routing,
+            &topology,
+            std::time::Duration::ZERO,
+        );
+        let sites = profile
+            .site_rules()
+            .into_iter()
+            .filter_map(|(name, rule)| {
+                let id = rule_connection(&rule.action, &decision)?;
+                let lane = profile.lanes.iter().find(|lane| lane.id == id)?;
+                let interface = lane.interface.as_str();
+                topology
+                    .interface(interface)
+                    .is_some_and(|entry| entry.link_ready)
+                    .then(|| (name, interface.to_owned()))
+            })
+            .collect::<BTreeMap<_, _>>();
+        // Also a later or application rule for the same name.
+        let connections = profile
+            .rules
+            .iter()
+            .filter_map(|rule| {
+                let RuleTarget::Domain(name) = rule.target.normalized() else {
+                    return None;
+                };
+                Some((rule.id.clone(), sites.get(&name)?.clone()))
+            })
+            .collect();
+        self.resolutions
+            .snapshot_through(profile, &connections)
+            .await
     }
 
     /// Which connection new traffic to `host` uses under the applied policy.
@@ -710,6 +765,18 @@ where
                     .map(|lane| (lane.id.clone(), lane.interface.as_str().to_owned()))
                     .collect(),
                 (None, None) => vec![],
+            };
+            // Asking every connection would tell the others what this one
+            // keeps to itself.
+            let only = state
+                .applied_profile
+                .as_ref()
+                .filter(|_| plan.is_some())
+                .and_then(|profile| own_connection(profile, &state.primary, &host));
+            let lanes: Vec<(LaneId, String)> = lanes;
+            let lanes = match only {
+                Some(id) => lanes.into_iter().filter(|(lane, _)| *lane == id).collect(),
+                None => lanes,
             };
             (plan, lanes)
         };
@@ -926,7 +993,7 @@ where
         };
         let resolved = match &approved {
             Some(snapshot) => Ok(snapshot.resolutions.clone()),
-            None => self.resolutions.snapshot(&profile).await,
+            None => self.resolve_sites(&profile).await,
         };
         let resolutions = match resolved {
             Ok(snapshot) => snapshot,
@@ -1110,7 +1177,7 @@ where
             return;
         };
         // Never hold the mutation lock during host resolution.
-        let answers = self.resolutions.snapshot(&armed.profile).await;
+        let answers = self.resolve_sites(&armed.profile).await;
         if let Ok(answers) = &answers {
             self.observed.lock().await.record(&armed.profile, answers);
             if self.add_new_addresses(&armed, answers).await {
@@ -1927,6 +1994,23 @@ where
     }
 }
 
+/// The only connection that may be asked for `host`: that of the closest site
+/// rule, if the applied profile wants it so.
+fn own_connection(profile: &Profile, primary: &RuntimeStatus, host: &str) -> Option<LaneId> {
+    if !profile.routing.rule_dns {
+        return None;
+    }
+    let (_, rule) = profile
+        .site_rules()
+        .into_iter()
+        .filter(|(name, _)| {
+            host.strip_suffix(name.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+        })
+        .max_by_key(|(name, _)| name.len())?;
+    rule_connection(&rule.action, primary.decision.as_ref()?)
+}
+
 /// What a DNS check was started for; a later answer applies only to that.
 struct ArmedPolicy {
     profile: Profile,
@@ -1992,17 +2076,43 @@ pub struct SystemResolutionProvider;
 #[async_trait]
 impl ResolutionProvider for SystemResolutionProvider {
     async fn snapshot(&self, profile: &Profile) -> Result<ResolutionSnapshot, DaemonError> {
+        self.snapshot_through(profile, &BTreeMap::new()).await
+    }
+
+    async fn snapshot_through(
+        &self,
+        profile: &Profile,
+        connections: &BTreeMap<RuleId, String>,
+    ) -> Result<ResolutionSnapshot, DaemonError> {
+        let failed = |error: &dyn std::fmt::Display| DaemonError::resolution(error.to_string());
+        let bus = if connections.is_empty() {
+            None
+        } else {
+            Some(links::connect().await.map_err(|error| failed(&error))?)
+        };
+        let sites = profile
+            .site_rules()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
         let mut snapshot = ResolutionSnapshot::empty();
         for rule in profile.rules.iter().filter(|rule| rule.enabled) {
             let RuleTarget::Domain(domain) = &rule.target else {
                 continue;
             };
-            let mut addresses: Vec<_> = resolve_domain(domain)
-                .await
-                .map_err(|error| DaemonError::resolution(error.to_string()))?
-                .into_iter()
-                .map(ip_host_network)
-                .collect();
+            let own = match (&bus, connections.get(&rule.id)) {
+                (Some(bus), Some(interface)) => answer_through(bus, domain, interface, &sites)
+                    .await
+                    .map_err(|error| failed(&error))?,
+                _ => None,
+            };
+            let answers = match own {
+                Some(answers) => answers,
+                None => resolve_domain(domain)
+                    .await
+                    .map_err(|error| failed(&error))?,
+            };
+            let mut addresses: Vec<_> = answers.into_iter().map(ip_host_network).collect();
             addresses.sort_unstable();
             addresses.dedup();
             snapshot.insert(rule.id.clone(), addresses);

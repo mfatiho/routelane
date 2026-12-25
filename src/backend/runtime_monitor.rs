@@ -21,6 +21,9 @@ pub struct MonitorTiming {
     pub coalesce: Duration,
     /// Bounded wait before restarting a monitor that closed or failed.
     pub restart_backoff: Duration,
+    /// Network managers rewrite DNS settings without a kernel notification,
+    /// so an armed runtime with `rule_dns` is checked again after this time.
+    pub names_recheck: Duration,
 }
 
 impl Default for MonitorTiming {
@@ -28,6 +31,7 @@ impl Default for MonitorTiming {
         Self {
             coalesce: Duration::from_millis(150),
             restart_backoff: Duration::from_secs(1),
+            names_recheck: Duration::from_secs(60),
         }
     }
 }
@@ -54,13 +58,13 @@ pub async fn drive_runtime(
     timing: MonitorTiming,
     restart: impl Fn(),
 ) {
-    let mut deadline = failback_wait(refresher.refresh().await);
+    let mut deadline = next_check(refresher.refresh().await, timing);
     loop {
         let event = match deadline {
             Some(wait) => match tokio::time::timeout(wait, events.recv()).await {
                 Ok(event) => event,
                 Err(_) => {
-                    deadline = failback_wait(refresher.refresh().await);
+                    deadline = next_check(refresher.refresh().await, timing);
                     continue;
                 }
             },
@@ -71,22 +75,23 @@ pub async fn drive_runtime(
             Some(MonitorEvent::Changed) => {
                 tokio::time::sleep(timing.coalesce).await;
                 while let Ok(MonitorEvent::Changed) = events.try_recv() {}
-                deadline = failback_wait(refresher.refresh().await);
+                deadline = next_check(refresher.refresh().await, timing);
             }
             Some(MonitorEvent::Closed(reason)) => {
                 refresher.degrade(reason).await;
                 tokio::time::sleep(timing.restart_backoff).await;
                 restart();
-                deadline = failback_wait(refresher.refresh().await);
+                deadline = next_check(refresher.refresh().await, timing);
             }
         }
     }
 }
 
-fn failback_wait(status: Option<RuntimeStatus>) -> Option<Duration> {
-    status
-        .and_then(|status| status.failback_in_ms)
-        .map(Duration::from_millis)
+fn next_check(status: Option<RuntimeStatus>, timing: MonitorTiming) -> Option<Duration> {
+    let status = status?;
+    let names = status.rule_dns.map(|_| timing.names_recheck);
+    let failback = status.failback_in_ms.map(Duration::from_millis);
+    failback.into_iter().chain(names).min()
 }
 
 /// Forwards `ip monitor link address route` notifications into a bounded
@@ -141,15 +146,18 @@ mod tests {
         refreshes: AtomicUsize,
         degraded: Mutex<Vec<String>>,
         failback_in_ms: Mutex<Option<u64>>,
+        rule_dns: std::sync::atomic::AtomicBool,
     }
 
     impl RuntimeRefresher for Counting {
         fn refresh(&self) -> Pin<Box<dyn Future<Output = Option<RuntimeStatus>> + Send + '_>> {
             self.refreshes.fetch_add(1, Ordering::SeqCst);
+            let rule_dns = self.rule_dns.load(Ordering::SeqCst).then(Default::default);
             let failback_in_ms = self.failback_in_ms.lock().unwrap().take();
             Box::pin(async move {
                 Some(RuntimeStatus {
                     failback_in_ms,
+                    rule_dns,
                     ..RuntimeStatus::default()
                 })
             })
@@ -163,6 +171,7 @@ mod tests {
     const TIMING: MonitorTiming = MonitorTiming {
         coalesce: Duration::from_millis(20),
         restart_backoff: Duration::from_millis(30),
+        names_recheck: Duration::from_secs(60),
     };
 
     fn refreshes(refresher: &Counting) -> usize {
@@ -206,6 +215,29 @@ mod tests {
         assert_eq!(refreshes(&refresher), 2);
         drop(sender);
         driver.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_runtime_with_rule_dns_is_checked_periodically() {
+        for (rule_dns, expected) in [(false, 1..=1), (true, 3..=100)] {
+            let refresher = Arc::new(Counting::default());
+            refresher.rule_dns.store(rule_dns, Ordering::SeqCst);
+            let (sender, receiver) = mpsc::channel(1);
+            let driver = {
+                let refresher = Arc::clone(&refresher);
+                let timing = MonitorTiming {
+                    names_recheck: Duration::from_millis(20),
+                    ..TIMING
+                };
+                tokio::spawn(
+                    async move { drive_runtime(&*refresher, receiver, timing, || {}).await },
+                )
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(expected.contains(&refreshes(&refresher)), "{rule_dns}");
+            drop(sender);
+            driver.await.unwrap();
+        }
     }
 
     #[tokio::test]

@@ -17,7 +17,6 @@ use crate::ui::application_row::{
     application_action_request, create_compact_application_row, ApplicationAction,
     CompactApplicationRow,
 };
-use crate::ui::automatic_addresses::AutomaticAddresses;
 use crate::ui::confirm::{confirm_destructive_action, confirm_destructive_action_with_label};
 use crate::ui::connections::ConnectionsPage;
 use crate::ui::controller::UiController;
@@ -36,6 +35,7 @@ use crate::ui::session::{same_profile, AfterSave, SaveState, UiSession};
 use crate::ui::settings::build_general_settings_dialog;
 use crate::ui::shell::{Section, Shell};
 use crate::ui::site_check::{open_site_check, SiteCheckActions};
+use crate::ui::site_options::SiteOptions;
 use crate::ui::tray::{spawn_tray, TrayCommand, TrayPresentation, APP_ICON_NAME};
 
 fn build_shortcuts_window(texts: Texts) -> gtk::ShortcutsWindow {
@@ -104,14 +104,16 @@ fn empty_default_profile() -> Profile {
 }
 
 /// The approved lane order, primary first, by display name.
+fn lane_name(profile: &Profile, id: &routelane::domain::LaneId) -> String {
+    profile
+        .lanes
+        .iter()
+        .find(|lane| &lane.id == id)
+        .map_or_else(|| id.as_str().to_owned(), |lane| lane.name.clone())
+}
+
 fn failover_order(profile: &Profile, texts: crate::ui::i18n::PrimaryTexts) -> String {
-    let lane_name = |id: &routelane::domain::LaneId| {
-        profile
-            .lanes
-            .iter()
-            .find(|lane| &lane.id == id)
-            .map_or_else(|| id.as_str().to_owned(), |lane| lane.name.clone())
-    };
+    let lane_name = |id: &routelane::domain::LaneId| lane_name(profile, id);
     let primary = match &profile.routing.primary {
         routelane::domain::PrimarySelection::FollowSystemDefault => texts.system_default.to_owned(),
         routelane::domain::PrimarySelection::Lane(id) => lane_name(id),
@@ -192,7 +194,7 @@ struct WindowUi {
     /// The daemon's last reported copy of the selected profile.
     daemon_copy: RefCell<Option<Profile>>,
     rules: ListPage,
-    automatic_addresses: AutomaticAddresses,
+    site_options: SiteOptions,
     applications: ListPage,
     connections: ConnectionsPage,
     catalog: RefCell<DesktopCatalog>,
@@ -397,6 +399,18 @@ impl WindowUi {
                 ActivationReason::Migrated => texts.impact_migrated.to_owned(),
                 ActivationReason::UsePrimary => texts.impact_use_primary.to_owned(),
                 ActivationReason::AutomaticAddresses => texts.impact_automatic_addresses.to_owned(),
+                ActivationReason::RuleDns(connections) => {
+                    let lines = connections.iter().map(|(lane, sites)| {
+                        let sites = sites.iter().map(String::as_str).collect::<Vec<_>>();
+                        let lane = lane.as_ref().map_or(texts.system_default.to_owned(), |id| {
+                            lane_name(&candidate, id)
+                        });
+                        format!("\n{lane}: {}", sites.join(", "))
+                    });
+                    std::iter::once(texts.impact_rule_dns.to_owned())
+                        .chain(lines)
+                        .collect()
+                }
                 ActivationReason::Warning(RoutingWarning::LocalNetworkRule {
                     rule_id,
                     network,
@@ -986,7 +1000,11 @@ impl WindowUi {
             .set_enabled(session.config_writable() && !session.is_busy() && !system_busy);
         self.rules.add.set_sensitive(editable);
         self.rules.group.set_sensitive(editable);
-        self.automatic_addresses.update(&profile, editable);
+        self.site_options.update(
+            &profile,
+            editable,
+            routelane::dns::links::programs_use_local_resolver(),
+        );
         self.applications.add.set_sensitive(editable);
         for rule in &profile.rules {
             if let Some(row) = self.app_rows.borrow().get(&rule.id) {
@@ -1268,8 +1286,8 @@ fn build_window_with_repository(
     window.add_action(&about);
     let overview = Overview::new(texts);
     let rules = ListPage::new(texts, Section::Rules);
-    let automatic_addresses = AutomaticAddresses::new(texts);
-    rules.body.append(&automatic_addresses.root);
+    let site_options = SiteOptions::new(texts);
+    rules.body.append(&site_options.root);
     let applications = ListPage::new(texts, Section::Applications);
     let weak_slot = Rc::new(RefCell::new(Weak::<WindowUi>::new()));
     let save_slot = weak_slot.clone();
@@ -1312,7 +1330,7 @@ fn build_window_with_repository(
         loaded_from_file,
         daemon_copy: RefCell::new(None),
         rules,
-        automatic_addresses,
+        site_options,
         applications,
         connections,
         catalog: RefCell::new(DesktopCatalog::default()),
@@ -1404,13 +1422,13 @@ fn build_window_with_repository(
         });
     }
     let weak = Rc::downgrade(&ui);
-    ui.automatic_addresses.connect_changed(move |enabled| {
+    ui.site_options.connect_changed(move |option, enabled| {
         let weak = weak.clone();
         // The switch is still changing; a refused save shows the old value.
         glib::idle_add_local_once(move || {
             if let Some(ui) = weak.upgrade() {
                 let mut candidate = ui.profile.borrow().clone();
-                candidate.routing.automatic_addresses = enabled;
+                option.set(&mut candidate.routing, enabled);
                 if !ui.save_profile(candidate) {
                     ui.render();
                 }
@@ -3032,7 +3050,8 @@ pub(crate) mod tests {
         window.destroy();
         drain();
         assert_saved_edits_survive_reopening(&app);
-        assert_automatic_addresses_are_opt_in(&app);
+        assert_rule_dns_needs_the_local_resolver();
+        assert_site_options_are_opt_in(&app);
         assert_primary_selection_is_confirmed_cancel_safe_and_reopens(&app, texts);
         for language in [
             routelane::config::Language::Tr,
@@ -4884,9 +4903,40 @@ pub(crate) mod tests {
         assert_eq!(shown(Some("Applied"), &["Applied", "From CLI"]), "From CLI");
     }
 
-    /// The switch belongs to the profile: it is shown only when it can do
+    /// Without the local resolver the DNS switch explains itself and can only
+    /// be turned off.
+    fn assert_rule_dns_needs_the_local_resolver() {
+        use crate::ui::site_options::SiteOptions;
+        let texts = routelane::config::Language::Tr.texts();
+        let options = SiteOptions::new(texts);
+        let switch = find_named(options.root.upcast_ref(), "rule-dns").unwrap();
+        let row = switch
+            .ancestor(adw::ActionRow::static_type())
+            .unwrap()
+            .downcast::<adw::ActionRow>()
+            .unwrap();
+        let mut profile = empty_default_profile();
+        for (local_resolver, saved, usable) in [
+            (true, false, true),
+            (false, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            profile.routing.rule_dns = saved;
+            options.update(&profile, true, local_resolver);
+            assert_eq!(row.is_sensitive(), usable, "{local_resolver} {saved}");
+            let hint = if local_resolver {
+                texts.ux.rule_dns_hint
+            } else {
+                texts.ux.rule_dns_unavailable
+            };
+            assert_eq!(row.subtitle().as_deref(), Some(hint));
+        }
+    }
+
+    /// The switches belong to the profile: they are shown only when they can do
     /// something, saved without activating, and restored on reopening.
-    fn assert_automatic_addresses_are_opt_in(app: &adw::Application) {
+    fn assert_site_options_are_opt_in(app: &adw::Application) {
         let temp = tempfile::TempDir::new().unwrap();
         let path = temp.path().join("config.json");
         let site = Rule {
@@ -4897,10 +4947,12 @@ pub(crate) mod tests {
             target: routelane::domain::RuleTarget::Domain("site.example".into()),
             action: RuleAction::Block,
         };
-        let saved = || {
-            ConfigRepository::new(&path).load().unwrap().profiles[0]
-                .routing
-                .automatic_addresses
+        let saved = |name: &str| {
+            let routing = &ConfigRepository::new(&path).load().unwrap().profiles[0].routing;
+            match name {
+                "rule-dns" => routing.rule_dns,
+                _ => routing.automatic_addresses,
+            }
         };
         for (action, visible) in [(RuleAction::Block, false), (RuleAction::Direct, true)] {
             let mut document = ConfigV4::default();
@@ -4943,18 +4995,22 @@ pub(crate) mod tests {
                     .select(Section::Rules)
             });
             drain();
-            let switch = find_named(window.upcast_ref(), "automatic-addresses")
-                .unwrap()
-                .downcast::<gtk::Switch>()
-                .unwrap();
-            assert_eq!(switch.is_mapped(), visible);
-            assert!(!switch.is_active(), "off by default");
+            for name in ["automatic-addresses", "rule-dns"] {
+                let switch = find_named(window.upcast_ref(), name)
+                    .unwrap()
+                    .downcast::<gtk::Switch>()
+                    .unwrap();
+                assert_eq!(switch.is_mapped(), visible, "{name}");
+                assert!(!switch.is_active(), "{name} is off by default");
+                if visible {
+                    switch.set_active(true);
+                    drain();
+                    wait_for(|| saved(name));
+                    wait_for(|| switch.is_active());
+                }
+            }
             if visible {
-                switch.set_active(true);
-                drain();
-                wait_for(saved);
-                wait_for(|| switch.is_active() && switch.is_sensitive());
-                screenshot(&window, "rules-automatic-addresses.png");
+                screenshot(&window, "rules-site-options.png");
             }
             assert!(requests.try_recv().is_err(), "saving activates nothing");
             window.destroy();

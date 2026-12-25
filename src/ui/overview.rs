@@ -9,11 +9,12 @@ use libadwaita::{self as adw, prelude::*};
 use routelane::domain::{HealthState, Profile, Rule, RuleAction, RuleSource};
 use routelane::health::{DiagnosticCode, DiagnosticSubject};
 use routelane::{
-    backend::{FamilyExit, RuntimePhase},
+    backend::{FamilyExit, RuntimePhase, UncoveredReason},
     domain::{LaneId, PrimarySelection},
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     rc::Rc,
 };
 
@@ -97,6 +98,16 @@ struct Attention {
     technical: Vec<String>,
 }
 
+/// The first two sites and how many more there are.
+fn short_list(sites: &[String]) -> String {
+    match sites {
+        [first, second, rest @ ..] if !rest.is_empty() => {
+            format!("{first}, {second} +{}", rest.len())
+        }
+        sites => sites.join(", "),
+    }
+}
+
 fn attention_items(profile: &Profile, session: &UiSession, texts: Texts) -> Attention {
     let status = session
         .snapshot_known()
@@ -149,10 +160,7 @@ fn attention_items(profile: &Profile, session: &UiSession, texts: Texts) -> Atte
             };
             let subject = match diagnostic.domains.as_slice() {
                 [] => subject.to_owned(),
-                [first, second, rest @ ..] if !rest.is_empty() => {
-                    format!("{first}, {second} +{}", rest.len())
-                }
-                domains => domains.join(", "),
+                domains => short_list(domains),
             };
             let mut text = format!("{subject}: {summary}");
             if diagnostic.code == DiagnosticCode::DnsAnswersChanged
@@ -182,6 +190,34 @@ fn attention_items(profile: &Profile, session: &UiSession, texts: Texts) -> Atte
                     .map(|a| a.description.as_str())
                     .unwrap_or("")
             ));
+        }
+        let mut leaking = BTreeMap::<UncoveredReason, Vec<String>>::new();
+        for site in status
+            .primary
+            .rule_dns
+            .iter()
+            .flat_map(|dns| &dns.uncovered)
+        {
+            leaking
+                .entry(site.reason)
+                .or_default()
+                .push(site.name.clone());
+        }
+        for (reason, sites) in leaking {
+            let summary = match reason {
+                UncoveredReason::NoResolver => texts.ux.name_no_resolver,
+                UncoveredReason::ConnectionMissing => texts.ux.name_connection_missing,
+                UncoveredReason::NoServer => texts.ux.name_no_server,
+                UncoveredReason::ManagedElsewhere => texts.ux.name_managed_elsewhere,
+                UncoveredReason::LocalName => texts.ux.name_local,
+                UncoveredReason::TooMany => texts.ux.name_too_many,
+                UncoveredReason::Failed => texts.ux.name_failed,
+            };
+            result.items.push(AttentionItem {
+                text: format!("{}: {summary}", short_list(&sites)),
+                action: AttentionAction::Warning,
+            });
+            result.technical.push(sites.join("\n"));
         }
         if status.primary.phase == RuntimePhase::NeedsReauthorization {
             result.items.push(AttentionItem {
@@ -1126,6 +1162,52 @@ pub(crate) mod tests {
                     .any(|item| item.text == format!("{expected}{}", texts.ux.dns_changed)));
             }
         }
+    }
+
+    #[test]
+    fn a_site_whose_name_can_leak_is_named_with_the_reason() {
+        use routelane::backend::{RuleDnsStatus, UncoveredReason, UncoveredSite};
+        let profile = profile();
+        let mut session = applied_session(&profile);
+        let site = |name: &str, reason| UncoveredSite {
+            name: name.into(),
+            reason,
+        };
+        let mut shown = |uncovered: Vec<UncoveredSite>| {
+            let mut status = session.confirmed_status().unwrap().clone();
+            status.event_sequence += 1;
+            status.primary.rule_dns = Some(RuleDnsStatus { uncovered });
+            session.handle_daemon(DaemonToUi::Snapshot {
+                epoch: 1,
+                status,
+                profiles: vec![profile.clone()],
+            });
+            attention_items(&profile, &session, Language::Tr.texts())
+                .items
+                .into_iter()
+                .map(|item| (item.text, item.action == AttentionAction::Warning))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(vec![]), vec![]);
+        let texts = Language::Tr.texts().ux;
+        assert_eq!(
+            shown(vec![
+                site("one.example", UncoveredReason::ConnectionMissing),
+                site("wiki.corp.example", UncoveredReason::LocalName),
+                site("two.example", UncoveredReason::ConnectionMissing),
+                site("three.example", UncoveredReason::ConnectionMissing),
+            ]),
+            [
+                (
+                    format!(
+                        "one.example, two.example +1: {}",
+                        texts.name_connection_missing
+                    ),
+                    true
+                ),
+                (format!("wiki.corp.example: {}", texts.name_local), true),
+            ]
+        );
     }
 
     #[test]

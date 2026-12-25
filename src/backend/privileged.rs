@@ -660,89 +660,109 @@ impl FileAppliedStateStore {
 
 impl AppliedStateStore for FileAppliedStateStore {
     fn load(&mut self) -> Result<Option<StoredAppliedState>, PrivilegedError> {
-        ensure_root_owned_directory(&self.directory)?;
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW)
-            .open(&self.path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(state_error(format!(
-                    "open persisted applied state: {error}"
-                )));
-            }
-        };
-        let metadata = file
-            .metadata()
-            .map_err(|error| state_error(format!("read state metadata: {error}")))?;
-        validate_root_owned_file(&metadata)?;
-        if metadata.len() > MAX_STATE_BYTES {
-            return Err(state_error(
-                "persisted applied state exceeds the size limit",
-            ));
-        }
-        let mut json = Vec::with_capacity(metadata.len() as usize);
-        file.take(MAX_STATE_BYTES + 1)
-            .read_to_end(&mut json)
-            .map_err(|error| state_error(format!("read persisted applied state: {error}")))?;
-        if json.len() as u64 > MAX_STATE_BYTES {
-            return Err(state_error(
-                "persisted applied state exceeds the size limit",
-            ));
-        }
-        decode_journal(&json).map(Some)
+        read_state_file(&self.directory, &self.path)?
+            .map(|json| decode_journal(&json))
+            .transpose()
     }
 
     fn save(&mut self, state: &StoredAppliedState) -> Result<(), PrivilegedError> {
-        ensure_root_owned_directory(&self.directory)?;
         let json = serde_json::to_vec(state)
             .map_err(|error| state_error(format!("encode applied state: {error}")))?;
-        if json.len() as u64 > MAX_STATE_BYTES {
-            return Err(state_error(
-                "applied state exceeds the persistence size limit",
-            ));
-        }
-
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| state_error(format!("read system clock: {error}")))?
-            .as_nanos();
-        let temporary = self
-            .directory
-            .join(format!(".applied-plan.{}.{nonce}.tmp", std::process::id()));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(|error| state_error(format!("create temporary state file: {error}")))?;
-            file.write_all(&json)
-                .map_err(|error| state_error(format!("write temporary state file: {error}")))?;
-            file.sync_all()
-                .map_err(|error| state_error(format!("sync temporary state file: {error}")))?;
-            fs::rename(&temporary, &self.path).map_err(|error| {
-                state_error(format!("atomically replace applied state: {error}"))
-            })?;
-            sync_directory(&self.directory)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        write_state_file(&self.directory, &self.path, &json)
     }
 
     fn clear(&mut self) -> Result<(), PrivilegedError> {
-        ensure_root_owned_directory(&self.directory)?;
-        match fs::remove_file(&self.path) {
-            Ok(()) => sync_directory(&self.directory),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(state_error(format!(
-                "remove persisted applied state: {error}"
-            ))),
+        remove_state_file(&self.directory, &self.path)
+    }
+}
+
+/// Reads one root-owned file of the helper's state directory.
+pub(super) fn read_state_file(
+    directory: &Path,
+    path: &Path,
+) -> Result<Option<Vec<u8>>, PrivilegedError> {
+    ensure_root_owned_directory(directory)?;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(state_error(format!(
+                "open persisted applied state: {error}"
+            )));
         }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| state_error(format!("read state metadata: {error}")))?;
+    validate_root_owned_file(&metadata)?;
+    if metadata.len() > MAX_STATE_BYTES {
+        return Err(state_error(
+            "persisted applied state exceeds the size limit",
+        ));
+    }
+    let mut json = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut json)
+        .map_err(|error| state_error(format!("read persisted applied state: {error}")))?;
+    if json.len() as u64 > MAX_STATE_BYTES {
+        return Err(state_error(
+            "persisted applied state exceeds the size limit",
+        ));
+    }
+    Ok(Some(json))
+}
+
+/// Replaces such a file atomically; durable when it returns.
+pub(super) fn write_state_file(
+    directory: &Path,
+    path: &Path,
+    json: &[u8],
+) -> Result<(), PrivilegedError> {
+    ensure_root_owned_directory(directory)?;
+    if json.len() as u64 > MAX_STATE_BYTES {
+        return Err(state_error(
+            "applied state exceeds the persistence size limit",
+        ));
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| state_error(format!("read system clock: {error}")))?
+        .as_nanos();
+    let temporary = directory.join(format!(".applied-plan.{}.{nonce}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| state_error(format!("create temporary state file: {error}")))?;
+        file.write_all(json)
+            .map_err(|error| state_error(format!("write temporary state file: {error}")))?;
+        file.sync_all()
+            .map_err(|error| state_error(format!("sync temporary state file: {error}")))?;
+        fs::rename(&temporary, path)
+            .map_err(|error| state_error(format!("atomically replace applied state: {error}")))?;
+        sync_directory(directory)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+pub(super) fn remove_state_file(directory: &Path, path: &Path) -> Result<(), PrivilegedError> {
+    ensure_root_owned_directory(directory)?;
+    match fs::remove_file(path) {
+        Ok(()) => sync_directory(directory),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(state_error(format!(
+            "remove persisted applied state: {error}"
+        ))),
     }
 }
 
@@ -815,6 +835,8 @@ pub struct CommandPrivilegedBackend<E, S = InMemoryAppliedStateStore> {
     /// Process-local: when the next address extension may commit, and the wait
     /// that a failure doubles.
     extension_held_back: Option<(Duration, Duration)>,
+    /// Absent where the backend must not touch the computer's DNS settings.
+    rule_dns: Option<super::rule_dns::RuleDns>,
 }
 
 /// The armed runtime: the journaled record plus process-local selector state
@@ -830,6 +852,8 @@ struct ArmedRuntime {
     /// rollback writes come back as kernel notifications; the same candidate
     /// is retried only after an exponential wait, new evidence at once.
     held_back: Option<HeldBackCandidate>,
+    /// Process-local: the outcome of the last name check.
+    rule_dns: Option<super::RuleDnsStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -925,7 +949,14 @@ impl<E, S> CommandPrivilegedBackend<E, S> {
             runtime_loaded: false,
             recovery_held_back: None,
             extension_held_back: None,
+            rule_dns: None,
         }
+    }
+
+    /// Supplies access to the names each connection's DNS is asked for.
+    pub(crate) fn with_rule_dns(mut self, rule_dns: super::rule_dns::RuleDns) -> Self {
+        self.rule_dns = Some(rule_dns);
+        self
     }
 
     /// Supplies the boot, network-namespace and token source a grant binds to.
@@ -952,6 +983,10 @@ impl Default for SystemPrivilegedBackend {
         Self::with_store(ProcessCommandExecutor, FileAppliedStateStore::default())
             .with_interface_settings(super::SystemMarkAwareRpfBackend)
             .with_runtime_environment(super::SystemRuntimeEnvironment)
+            .with_rule_dns(super::rule_dns::RuleDns::new(
+                super::rule_dns::SystemLinkDns::default(),
+                super::rule_dns::FileRuleDnsStore::new(STATE_DIRECTORY),
+            ))
     }
 }
 
@@ -1202,10 +1237,11 @@ where
                 self.store.clear()?;
                 self.restore_receipt = None;
             }
-            self.revoke_runtime();
+            let mut diagnostics = vec!["no persisted RouteLane ownership to clean".to_owned()];
+            diagnostics.extend(self.revoke_runtime());
             return Ok(CleanupResponse {
                 cleaned: false,
-                diagnostics: vec!["no persisted RouteLane ownership to clean".to_owned()],
+                diagnostics,
             });
         };
         verify_cleanup_table_ownership(
@@ -1225,13 +1261,15 @@ where
         // Revoke runtime authority before any resource changes, so a queued
         // refresh can never resurrect what this cleanup removes. Not earlier:
         // a cleanup refused above removes nothing, and failover must go on.
-        self.revoke_runtime();
+        let names = self.revoke_runtime();
         let mut runner = CommandKernelRunner::new(&mut self.executor, Some(current));
         runner
             .snapshot()
             .and_then(|_| runner.restore(None))
             .map_err(|error| PrivilegedError::new(error.to_string()))?;
-        let diagnostics = restore_setting_receipts(&mut *self.settings, &self.interface_settings);
+        let mut diagnostics =
+            restore_setting_receipts(&mut *self.settings, &self.interface_settings);
+        diagnostics.extend(names);
         self.interface_settings.clear();
         match restore_receipt.clone() {
             Some(receipt) => {
@@ -1249,10 +1287,61 @@ where
         })
     }
 
-    fn revoke_runtime(&mut self) {
+    /// Ends the runtime and takes back its DNS names. Returns a diagnostic if
+    /// some stay; routing is cleaned up regardless.
+    fn revoke_runtime(&mut self) -> Option<String> {
         self.runtime = None;
         self.runtime_restore = None;
         self.runtime_loaded = true;
+        self.update_rule_dns(None);
+        self.rule_dns
+            .as_mut()
+            .is_some_and(super::rule_dns::RuleDns::holds_names)
+            .then(|| {
+                "the DNS names of routed sites could not be taken back from systemd-resolved; disable routing again or restart the computer".to_owned()
+            })
+    }
+
+    /// Gives every connection the site names that `policy` wants there, or
+    /// takes all of them back. Never fails: what is not covered is reported.
+    fn update_rule_dns(
+        &mut self,
+        policy: Option<(
+            &crate::domain::Profile,
+            &KernelPlan,
+            &super::PrimaryDecision,
+        )>,
+    ) -> Option<super::RuleDnsStatus> {
+        let policy = policy.filter(|(profile, ..)| profile.routing.rule_dns);
+        let sites = policy.map_or_else(Vec::new, |(profile, plan, decision)| {
+            super::rule_dns::site_names(profile, plan, decision)
+        });
+        let uncovered = match &mut self.rule_dns {
+            Some(rule_dns) => rule_dns.reconcile(&sites, &mut *self.settings),
+            None => super::rule_dns::without_resolver(&sites),
+        };
+        policy.map(|_| super::RuleDnsStatus { uncovered })
+    }
+
+    /// `update_rule_dns` for the committed policy. A frozen runtime changes
+    /// nothing here either.
+    fn follow_rule_dns(&mut self) {
+        let Some(runtime) = self.runtime.clone() else {
+            self.update_rule_dns(None);
+            return;
+        };
+        let Some(current) = self.current.clone() else {
+            return;
+        };
+        if runtime.phase == RuntimePhase::NeedsReauthorization {
+            return;
+        }
+        let record = &runtime.record;
+        let status =
+            self.update_rule_dns(Some((&record.profile, current.plan(), &record.decision)));
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.rule_dns = status;
+        }
     }
 
     /// A pending transaction whose rollback cannot finish (for example the
@@ -1310,7 +1399,7 @@ where
             ))
         })?;
         // Revoke runtime authority before any resource changes.
-        self.revoke_runtime();
+        let names = self.revoke_runtime();
         let lost = expectations.lost_unicast.clone();
         let mut runner =
             CommandKernelRunner::new(&mut self.executor, active).with_lost_unicast(&lost);
@@ -1329,7 +1418,8 @@ where
                 receipts.push(receipt.clone());
             }
         }
-        let diagnostics = restore_setting_receipts(&mut *self.settings, &receipts);
+        let mut diagnostics = restore_setting_receipts(&mut *self.settings, &receipts);
+        diagnostics.extend(names);
         self.interface_settings.clear();
         match restore_receipt.clone() {
             Some(receipt) => {
@@ -2149,6 +2239,7 @@ where
                 last_error: mismatch,
                 failback_in_ms: None,
                 held_back: None,
+                rule_dns: None,
             }
         });
         self.runtime_loaded = true;
@@ -2194,6 +2285,7 @@ where
                 last_error: runtime.last_error.clone(),
                 failback_in_ms: runtime.failback_in_ms,
                 unmatched_traffic: Some(runtime.record.profile.routing.unmatched_traffic),
+                rule_dns: runtime.rule_dns.clone(),
             },
         }
     }
@@ -2356,13 +2448,31 @@ where
             .map(|rule| rule.id.clone())
             .collect::<Vec<_>>();
         prepare(&applications)?;
-        self.transition_with(
-            &plan,
-            None,
-            &lost_unicast,
-            Some(record.clone()),
-            Some(restore),
-        )?;
+        // Before the rules: a site is not used through its connection while
+        // its name is still asked elsewhere.
+        let rule_dns = self.update_rule_dns(Some((profile, &plan, &record.decision)));
+        let unwritten = rule_dns.iter().flat_map(|status| &status.uncovered);
+        let committed = match unwritten
+            .filter(|site| site.reason == super::UncoveredReason::Failed)
+            .count()
+        {
+            0 => self
+                .transition_with(
+                    &plan,
+                    None,
+                    &lost_unicast,
+                    Some(record.clone()),
+                    Some(restore),
+                )
+                .map(drop),
+            count => Err(PrivilegedError::new(format!(
+                "systemd-resolved did not accept the names of {count} routed sites; nothing was changed"
+            ))),
+        };
+        if let Err(error) = committed {
+            self.follow_rule_dns();
+            return Err(error);
+        }
         self.runtime = Some(ArmedRuntime {
             record,
             selector: Some(selector),
@@ -2370,6 +2480,7 @@ where
             last_error: None,
             failback_in_ms: None,
             held_back: None,
+            rule_dns,
         });
         Ok(RuntimeApplyResponse {
             status: self.runtime_status_snapshot(),
@@ -2412,6 +2523,8 @@ where
         // A copy: the transition journals the committed record, so a failed or
         // interrupted switch must still find it on the backend.
         let Some(mut runtime) = self.runtime.clone() else {
+            // Also after an interrupted cleanup.
+            self.follow_rule_dns();
             return Ok(self.runtime_status_snapshot());
         };
         let outcome = self.refresh_armed(&mut runtime, topology, now, unverified);
@@ -2435,6 +2548,8 @@ where
             runtime.selector = None;
         }
         self.runtime = Some(runtime);
+        // After the rules: failover never waits for systemd-resolved.
+        self.follow_rule_dns();
         Ok(self.runtime_status_snapshot())
     }
 
@@ -2687,7 +2802,9 @@ where
             last_error: None,
             failback_in_ms: None,
             held_back: None,
+            rule_dns: None,
         });
+        self.follow_rule_dns();
         Ok(self.runtime_status_snapshot())
     }
 }
@@ -5589,6 +5706,7 @@ impl InspectResponse {
             // Kernel tool output can quote a rule.
             *error = "details are visible to the user who enabled routing".to_owned();
         }
+        self.runtime.rule_dns = None;
         self
     }
 
@@ -10522,6 +10640,7 @@ mod tests {
                 backups: vec!["vinn".into()],
                 automatic_failover: true,
                 automatic_addresses: false,
+                rule_dns: false,
             },
             lanes: [("ethernet", "eth0"), ("vinn", "usb0")]
                 .into_iter()
@@ -10551,6 +10670,7 @@ mod tests {
         environment: FakeEnvironment,
         identities:
             Arc<Mutex<std::collections::BTreeMap<String, crate::backend::InterfaceIdentity>>>,
+        resolved: crate::backend::rule_dns::tests::SharedResolved,
     }
 
     impl RuntimeFixture {
@@ -10560,6 +10680,7 @@ mod tests {
                 store: FakeAppliedStateStore::default(),
                 environment: FakeEnvironment::default(),
                 identities: Arc::default(),
+                resolved: crate::backend::rule_dns::tests::SharedResolved::with_servers(&[2, 3]),
             }
         }
 
@@ -10572,6 +10693,11 @@ mod tests {
             )
             .with_interface_settings(LooseRpf(Arc::clone(&self.identities)))
             .with_runtime_environment(self.environment.clone())
+            .with_rule_dns(self.resolved.rule_dns())
+        }
+
+        fn dns_names(&self, ifindex: u32) -> Vec<String> {
+            self.resolved.0.lock().unwrap().names(ifindex)
         }
 
         /// The kernel as it is when `topology` is observed.
@@ -11413,6 +11539,210 @@ mod tests {
             .extend_addresses(&extension, 1000, &topology, Duration::from_secs(1))
             .is_err());
         assert_eq!(fixture.mutations(), before);
+    }
+
+    /// `site.example` is routed to VINN (3), `direct.example` follows the
+    /// primary (2, then 3) and `blocked.example` is blocked.
+    fn named_activation(generation: u64) -> super::RuntimeActivation {
+        use crate::domain::{RuleAction, RuleTarget};
+        let mut activation = site_activation(false);
+        activation.expected_generation = generation;
+        activation.profile.routing.rule_dns = true;
+        let site = activation.profile.rules[0].clone();
+        activation.profile.rules = vec![
+            site.clone(),
+            crate::domain::Rule {
+                id: "direct".into(),
+                priority: 2,
+                target: RuleTarget::Domain("Direct.example.".into()),
+                action: RuleAction::Direct,
+                ..site.clone()
+            },
+            crate::domain::Rule {
+                id: "blocked".into(),
+                priority: 3,
+                target: RuleTarget::Domain("blocked.example".into()),
+                action: RuleAction::Block,
+                ..site.clone()
+            },
+            // An earlier rule already decided this name.
+            crate::domain::Rule {
+                id: "later".into(),
+                priority: 4,
+                target: RuleTarget::Domain("blocked.example".into()),
+                ..site
+            },
+        ];
+        let mut resolutions = crate::backend::ResolutionSnapshot::empty();
+        for (id, address) in [
+            ("site", "203.0.113.1/32"),
+            ("direct", "203.0.113.2/32"),
+            ("blocked", "203.0.113.3/32"),
+            ("later", "203.0.113.3/32"),
+        ] {
+            resolutions.insert(id.into(), vec![address.parse().unwrap()]);
+        }
+        activation.resolutions = resolutions;
+        activation
+    }
+
+    fn activate(
+        fixture: &RuntimeFixture,
+        backend: &mut CommandPrivilegedBackend<FakeCommandExecutor, FakeAppliedStateStore>,
+        activation: &super::RuntimeActivation,
+    ) -> Result<crate::backend::RuntimeApplyResponse, PrivilegedError> {
+        backend.activate_runtime(activation, 1000, &fixture.observe(&up()), Duration::ZERO)
+    }
+
+    #[test]
+    fn site_names_follow_their_rules_until_cleanup() {
+        let fixture = RuntimeFixture::new();
+        fixture
+            .resolved
+            .0
+            .lock()
+            .unwrap()
+            .add(3, "home.example", false);
+        let mut backend = fixture.backend();
+        let status = activate(&fixture, &mut backend, &named_activation(0))
+            .unwrap()
+            .status;
+        assert_eq!(status.rule_dns, Some(Default::default()));
+        assert_eq!(fixture.dns_names(2), ["~direct.example"]);
+        assert_eq!(fixture.dns_names(3), ["home.example", "~site.example"]);
+
+        // The primary moves to VINN; a restarted helper knows the receipt only.
+        fixture.drop_unicast(20_000);
+        let mut backend = fixture.backend();
+        let status = backend
+            .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(status.phase, super::RuntimePhase::Armed);
+        assert_eq!(status.rule_dns, Some(Default::default()));
+        assert_eq!(fixture.dns_names(2), Vec::<String>::new());
+        assert_eq!(
+            fixture.dns_names(3),
+            ["home.example", "~direct.example", "~site.example"]
+        );
+
+        assert!(backend.cleanup().unwrap().cleaned);
+        assert_eq!(fixture.dns_names(3), ["home.example"]);
+        assert!(fixture.resolved.0.lock().unwrap().receipts.is_empty());
+    }
+
+    /// A blocked rule keeps its name on its own connection: moving it away
+    /// would ask the other one for a site that is closed anyway.
+    #[test]
+    fn a_site_without_its_connection_does_not_move_its_name() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        activate(&fixture, &mut backend, &named_activation(0)).unwrap();
+        fixture.drop_unicast(20_001);
+        let vinn_down = runtime_topology(Some(2), None, 2);
+        backend
+            .refresh_runtime(&fixture.observe(&vinn_down), Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(fixture.dns_names(2), ["~direct.example"]);
+        assert_eq!(fixture.dns_names(3), ["~site.example"]);
+    }
+
+    #[test]
+    fn a_profile_without_the_setting_leaves_dns_alone() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_site(&fixture, false);
+        assert_eq!(backend.runtime_status().unwrap().rule_dns, None);
+        assert!(fixture.resolved.0.lock().unwrap().log.is_empty());
+
+        // Turning the setting off takes the names back.
+        activate(&fixture, &mut backend, &named_activation(1)).unwrap();
+        assert_eq!(fixture.dns_names(3), ["~site.example"]);
+        let mut off = named_activation(2);
+        off.profile.routing.rule_dns = false;
+        let status = activate(&fixture, &mut backend, &off).unwrap().status;
+        assert_eq!(status.rule_dns, None);
+        assert!(fixture.dns_names(3).is_empty());
+    }
+
+    #[test]
+    fn a_failed_activation_keeps_the_previous_names_and_policy() {
+        // The names cannot be written.
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_site(&fixture, false);
+        fixture.resolved.0.lock().unwrap().broken = [3].into();
+        let before = fixture.mutations();
+        assert!(activate(&fixture, &mut backend, &named_activation(1)).is_err());
+        assert_eq!(fixture.mutations(), before, "no rule changed");
+        assert!(fixture.dns_names(2).is_empty());
+        assert_eq!(backend.runtime_status().unwrap().generation, 1);
+
+        // The rules cannot be written.
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_site(&fixture, false);
+        fixture.kernel.lock().unwrap().fail_activation = true;
+        assert!(activate(&fixture, &mut backend, &named_activation(1)).is_err());
+        assert!(fixture.dns_names(2).is_empty());
+        assert!(fixture.dns_names(3).is_empty());
+        assert!(fixture.resolved.0.lock().unwrap().receipts.is_empty());
+    }
+
+    #[test]
+    fn restoring_the_previous_policy_restores_its_names() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        activate(&fixture, &mut backend, &named_activation(0)).unwrap();
+        let mut off = named_activation(1);
+        off.profile.routing.rule_dns = false;
+        let response = activate(&fixture, &mut backend, &off).unwrap();
+        assert!(fixture.dns_names(3).is_empty());
+        let status = backend
+            .restore_runtime(&response.rollback_receipt, 1000)
+            .unwrap();
+        assert_eq!(status.rule_dns, Some(Default::default()));
+        assert_eq!(fixture.dns_names(3), ["~site.example"]);
+    }
+
+    /// Routing never depends on systemd-resolved; the loss is only reported.
+    #[test]
+    fn a_lost_resolver_does_not_stop_failover() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = fixture.backend();
+        activate(&fixture, &mut backend, &named_activation(0)).unwrap();
+        fixture.resolved.0.lock().unwrap().down = true;
+        fixture.drop_unicast(20_000);
+        let status = backend
+            .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(status.phase, super::RuntimePhase::Armed);
+        assert_eq!(effective(&status), lane_exit("vinn"));
+        let uncovered = status.rule_dns.unwrap().uncovered;
+        assert_eq!(
+            uncovered
+                .iter()
+                .map(|site| site.name.as_str())
+                .collect::<Vec<_>>(),
+            ["site.example", "direct.example"]
+        );
+        assert!(uncovered
+            .iter()
+            .all(|site| site.reason == crate::backend::UncoveredReason::NoResolver));
+        // It comes back: the next check covers the sites again.
+        fixture.resolved.0.lock().unwrap().down = false;
+        let status = backend
+            .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(61))
+            .unwrap();
+        assert_eq!(status.rule_dns, Some(Default::default()));
+    }
+
+    #[test]
+    fn another_user_does_not_learn_the_uncovered_sites() {
+        let fixture = RuntimeFixture::new();
+        fixture.resolved.0.lock().unwrap().not_in_use = true;
+        let mut backend = fixture.backend();
+        activate(&fixture, &mut backend, &named_activation(0)).unwrap();
+        let full = backend.inspect().unwrap();
+        assert_eq!(full.runtime.rule_dns.as_ref().unwrap().uncovered.len(), 2);
+        assert_eq!(full.clone().visible_to(1001).runtime.rule_dns, None);
+        assert_eq!(full.runtime.announcement().rule_dns, None);
     }
 
     #[test]

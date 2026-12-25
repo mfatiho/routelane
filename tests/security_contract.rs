@@ -106,3 +106,30 @@ fn the_permanent_security_rules_stay_in_the_guidelines() {
         assert!(guidelines.contains(part), "{part}");
     }
 }
+
+/// The approved DNS exception covers names on a connection, nothing else.
+#[test]
+fn dns_access_stays_limited_to_the_names_of_a_connection() {
+    let calls = read("src/dns/links.rs");
+    let calls = calls.split("mod tests").next().unwrap();
+    for allowed in ["\"SetLinkDomains\"", "\"SetLinkDefaultRoute\""] {
+        assert_eq!(calls.matches(allowed).count(), 1, "{allowed}");
+    }
+    assert_eq!(calls.matches("\"SetLink").count(), 2);
+    for source in [
+        "src/dns/links.rs",
+        "src/dns/resolved.rs",
+        "src/backend/rule_dns.rs",
+    ] {
+        let source = read(source);
+        for forbidden in ["SetLinkDNS", "RevertLink", "SetDNS", "SetDomains"] {
+            assert!(!source.contains(forbidden), "{forbidden}");
+        }
+    }
+    // Only the owner of the receipt writes.
+    for reader in ["src/daemon/service.rs", "src/dns/resolved.rs"] {
+        let source = read(reader);
+        assert!(!source.contains("links::set_domains"), "{reader}");
+        assert!(!source.contains("links::keep_default_route"), "{reader}");
+    }
+}

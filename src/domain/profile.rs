@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{RoutingPolicy, Rule, RuleAction, RuleId, RuleSource, RuleTarget};
+use super::{PrimarySelection, RoutingPolicy, Rule, RuleAction, RuleId, RuleSource, RuleTarget};
 
 macro_rules! string_id {
     ($name:ident) => {
@@ -65,6 +65,44 @@ pub struct Profile {
     pub lanes: Vec<Lane>,
     pub rules: Vec<Rule>,
     pub routing: RoutingPolicy,
+}
+
+impl Profile {
+    /// Every site name with the rule that decides it: the first one, as for
+    /// traffic. Application rules name no site for the rest of the computer.
+    pub fn site_rules(&self) -> Vec<(String, &Rule)> {
+        let mut rules = self
+            .rules
+            .iter()
+            .filter(|rule| rule.enabled && rule.source == RuleSource::Any)
+            .collect::<Vec<_>>();
+        rules.sort_by(|left, right| left.execution_cmp(right));
+        let mut seen = BTreeSet::new();
+        rules
+            .into_iter()
+            .filter_map(|rule| match rule.target.normalized() {
+                RuleTarget::Domain(name) => Some((name, rule)),
+                _ => None,
+            })
+            .filter(|(name, _)| seen.insert(name.clone()))
+            .collect()
+    }
+
+    /// The site names that `rule_dns` would keep to one connection, for a
+    /// person to read. `None` is a primary that follows the system.
+    pub fn site_connections(&self) -> BTreeMap<Option<LaneId>, BTreeSet<String>> {
+        let mut connections = BTreeMap::<_, BTreeSet<_>>::new();
+        for (name, rule) in self.site_rules() {
+            let lane = match (&rule.action, &self.routing.primary) {
+                (RuleAction::Route(lane), _) => Some(lane.clone()),
+                (RuleAction::Direct, PrimarySelection::Lane(lane)) => Some(lane.clone()),
+                (RuleAction::Direct, PrimarySelection::FollowSystemDefault) => None,
+                (RuleAction::Block, _) => continue,
+            };
+            connections.entry(lane).or_default().insert(name);
+        }
+        connections
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

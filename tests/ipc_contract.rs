@@ -187,6 +187,7 @@ impl PrivilegedHelperClient for FakeHelper {
             last_error: None,
             failback_in_ms: None,
             unmatched_traffic: Some(plan.unmatched_traffic),
+            rule_dns: None,
         };
         *self.runtime.lock().unwrap() = RuntimeStatus {
             generation: plan.generation,

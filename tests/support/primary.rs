@@ -16,6 +16,7 @@ pub fn profile() -> Profile {
             backups: vec!["vinn".into()],
             automatic_failover: true,
             automatic_addresses: false,
+            rule_dns: false,
         },
         lanes: [("ethernet", "eth0"), ("vinn", "usb0")]
             .into_iter()

@@ -4,6 +4,8 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+use super::links::{self, LinkDnsError};
+
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// `(interface index, address family, address bytes)`.
@@ -36,18 +38,55 @@ pub async fn interface_answers(host: &str, interfaces: &[String]) -> Vec<Vec<IpA
     answers
 }
 
+/// The answer of one interface's DNS servers. `Ok(None)` means that the system
+/// must decide: that interface cannot be asked, or the name belongs to another
+/// connection's own domain. An unanswered question is an error, so that no
+/// caller asks everyone instead. `sites` are names that may already have their
+/// own route-only domain.
+pub async fn answer_through(
+    connection: &zbus::Connection,
+    host: &str,
+    interface: &str,
+    sites: &[String],
+) -> Result<Option<Vec<IpAddr>>, LinkDnsError> {
+    let mut links = match links::read(connection).await {
+        Err(LinkDnsError::Unavailable) => return Ok(None),
+        links => links?,
+    };
+    links
+        .domains
+        .retain(|domain| !(domain.route_only && sites.contains(&domain.name)));
+    let Some(index) = interface_index(interface) else {
+        return Ok(None);
+    };
+    if !links.servers.contains(&index) || links.belongs_elsewhere(host, index) {
+        return Ok(None);
+    }
+    let lookup = resolve_on(connection, host, interface);
+    match tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await {
+        Ok(Some(addresses)) if !addresses.is_empty() => Ok(Some(addresses)),
+        _ => Err(LinkDnsError::Failed(format!(
+            "the DNS of {interface} did not resolve '{host}'"
+        ))),
+    }
+}
+
+/// `None` also for index 0, which would ask every interface at once.
+fn interface_index(interface: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(interface).ok()?;
+    // SAFETY: `name` is a valid NUL-terminated string for the whole call.
+    match unsafe { libc::if_nametoindex(name.as_ptr()) } {
+        0 => None,
+        index => Some(index),
+    }
+}
+
 async fn resolve_on(
     connection: &zbus::Connection,
     host: &str,
     interface: &str,
 ) -> Option<Vec<IpAddr>> {
-    let name = std::ffi::CString::new(interface).ok()?;
-    // SAFETY: `name` is a valid NUL-terminated string for the whole call.
-    let index = i32::try_from(unsafe { libc::if_nametoindex(name.as_ptr()) }).ok()?;
-    // Index 0 would ask every interface at once.
-    if index == 0 {
-        return None;
-    }
+    let index = i32::try_from(interface_index(interface)?).ok()?;
     let reply = connection
         .call_method(
             Some("org.freedesktop.resolve1"),

@@ -167,6 +167,31 @@ are still reported. The helper cannot check that an address really belongs to
 the site: it trusts the DNS answers of the user's own daemon. Added addresses
 are listed in Events and do not survive a deactivation or reboot.
 
+**Site names on the rule's connection** (the second switch there, or
+`routing.rule_dns`) is off by default. Normally every connection's DNS server
+is asked for a site's address, so the other network can see which sites you
+visit. When a profile with this setting is applied, the helper adds the names
+of its enabled Route and Direct domain rules to the connection of the rule in
+systemd-resolved, which then asks only that connection. The daemon looks the
+names up there too. RouteLane never changes a DNS server, `/etc/resolv.conf` or
+a saved connection; it removes exactly the names it added when routing is
+turned off, and they do not survive a reboot. A connection that served other
+names by default keeps doing so.
+
+It has limits. Overview and `routelanectl status` name each site that is not
+covered:
+
+- A name also covers its subdomains, although their traffic needs its own rule.
+- While the rule's connection is absent, its names are asked on the other one.
+- A network manager may drop the names. They are checked after every network
+  change and every 60 seconds; until then they can be asked elsewhere.
+- Names inside a domain that another connection declares, for example a company
+  network, stay there. So do single-word and `.local` names.
+- A browser with its own secure DNS, and any program that contacts a DNS server
+  itself, is not covered. The rule's own connection still sees the names.
+- It needs systemd-resolved as the system's resolver, and a connection that
+  systemd-networkd does not manage.
+
 A browser using a different resolver may still miss the applied addresses.
 Application affinity avoids depending on
 domain IP snapshots for new connections from supported host processes.
@@ -584,8 +609,8 @@ devices, and oversized files are rejected.
 ```
 
 Every version-4 profile requires a `routing` object with these four fields;
-unknown fields are rejected. The optional `automatic_addresses` is `false` when
-omitted. `unmatched_traffic` is `"PreserveSystem"` or
+unknown fields are rejected. The optional `automatic_addresses` and `rule_dns` are
+`false` when omitted. `unmatched_traffic` is `"PreserveSystem"` or
 `"UsePrimary"`, `primary` is either `"FollowSystemDefault"` or
 `{"Lane": "<lane-id>"}`, and `backups` lists the lane IDs the user approved
 for failover.

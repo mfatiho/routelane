@@ -154,6 +154,7 @@ impl PrivilegedHelperClient for RuntimeHelper {
         state.previous = Some((state.live.clone(), state.runtime.clone()));
         state.runtime = RuntimeStatus {
             unmatched_traffic: Some(mode),
+            rule_dns: None,
             grant: Some(RuntimeGrant {
                 owner_uid: 1000,
                 boot_id: "boot".into(),
@@ -774,6 +775,125 @@ async fn explaining_a_site_reports_every_answer_and_changes_nothing() {
     assert_eq!(after.generation, before.generation);
     assert_eq!(after.event_sequence, before.event_sequence);
     assert_eq!(helper.0.lock().unwrap().activations, 1);
+}
+
+/// Records who was asked for which site. Only `eth1` is connected.
+#[derive(Clone, Default)]
+struct AskedDns(Arc<Mutex<Vec<String>>>);
+
+#[async_trait]
+impl TopologyProvider for AskedDns {
+    async fn snapshot(&self, _: &Profile) -> Result<TopologySnapshot, DaemonError> {
+        Ok(routelane::backend::parse_topology(routelane::backend::TopologyInput {
+            links: br#"[{"ifindex":3,"ifname":"eth1","flags":["UP","LOWER_UP"],"operstate":"UP"}]"#,
+            addresses: br#"[{"ifindex":3,"ifname":"eth1","addr_info":[{"family":"inet","local":"192.168.0.2","scope":"global"}]}]"#,
+            routes_v4: br#"[{"dst":"default","dev":"eth1","gateway":"192.168.0.1"}]"#,
+            routes_v6: b"[]",
+            rules_v4: b"[]",
+            rules_v6: b"[]",
+        })
+        .unwrap())
+    }
+}
+
+#[async_trait]
+impl ResolutionProvider for AskedDns {
+    async fn snapshot(&self, profile: &Profile) -> Result<ResolutionSnapshot, DaemonError> {
+        self.snapshot_through(profile, &Default::default()).await
+    }
+    async fn snapshot_through(
+        &self,
+        profile: &Profile,
+        connections: &std::collections::BTreeMap<RuleId, String>,
+    ) -> Result<ResolutionSnapshot, DaemonError> {
+        let mut snapshot = ResolutionSnapshot::empty();
+        for rule in &profile.rules {
+            let asked = connections.get(&rule.id).map_or("system", String::as_str);
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{} {asked}", rule.id.as_str()));
+            snapshot.insert(rule.id.clone(), vec!["192.0.2.1/32".parse().unwrap()]);
+        }
+        Ok(snapshot)
+    }
+    async fn host_answers(&self, _: &str) -> Result<Vec<IpAddr>, DaemonError> {
+        Ok(vec!["192.0.2.1".parse().unwrap()])
+    }
+    async fn interface_answers(&self, _: &str, interfaces: &[String]) -> Vec<Vec<IpAddr>> {
+        self.0.lock().unwrap().extend_from_slice(interfaces);
+        vec![vec!["192.0.2.1".parse().unwrap()]; interfaces.len()]
+    }
+}
+
+#[tokio::test]
+async fn a_site_is_looked_up_on_the_connection_of_its_rule() {
+    let mut profile = profile();
+    let rule = profile.rules.remove(0);
+    for (id, interface) in [("off", "eth0"), ("vinn", "eth1")] {
+        profile.lanes.push(Lane {
+            id: id.into(),
+            name: id.to_owned(),
+            interface: interface.into(),
+            fallback_lane: None,
+            failure_policy: LaneFailurePolicy::Block,
+        });
+    }
+    for (id, action) in [
+        ("away", RuleAction::Route("off".into())),
+        ("routed", RuleAction::Route("vinn".into())),
+        ("primary", RuleAction::Direct),
+        ("shut", RuleAction::Block),
+    ] {
+        profile.rules.push(Rule {
+            id: id.into(),
+            target: RuleTarget::Domain(format!("{id}.example")),
+            action,
+            ..rule.clone()
+        });
+    }
+    profile.routing.primary = routelane::domain::PrimarySelection::Lane("vinn".into());
+    let dns = AskedDns::default();
+    let service = DaemonService::new(
+        dns.clone(),
+        dns.clone(),
+        RuntimeHelper::default(),
+        MemoryConfig::default(),
+    )
+    .unwrap();
+    let asked = || std::mem::take(&mut *dns.0.lock().unwrap());
+
+    service.preview_profile(profile.clone()).await.unwrap();
+    assert_eq!(
+        asked(),
+        [
+            "away system",
+            "routed system",
+            "primary system",
+            "shut system"
+        ]
+    );
+    profile.routing.rule_dns = true;
+    service.preview_profile(profile.clone()).await.unwrap();
+    // A blocked site has no connection; an absent one cannot be asked.
+    let expected = ["away system", "routed eth1", "primary eth1", "shut system"];
+    assert_eq!(asked(), expected);
+
+    service.apply_profile(profile).await.unwrap();
+    assert_eq!(asked(), expected);
+    service.check_domain_answers().await;
+    assert_eq!(asked(), expected);
+
+    // The site check must not tell the other connection's DNS either.
+    for (host, interfaces) in [
+        ("routed.example", vec!["eth1"]),
+        ("www.routed.example", vec!["eth1"]),
+        ("shut.example", vec!["eth0", "eth1"]),
+        ("other.example", vec!["eth0", "eth1"]),
+    ] {
+        service.explain_destination(host).await.unwrap();
+        assert_eq!(asked(), interfaces, "{host}");
+    }
 }
 
 /// The helper hides another user's rules: this daemon must not read that as

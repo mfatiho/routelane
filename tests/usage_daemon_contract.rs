@@ -88,6 +88,7 @@ impl PrivilegedHelperClient for Helper {
             phase: RuntimePhase::Armed,
             decision: Some(plan.primary.clone()),
             unmatched_traffic: Some(plan.unmatched_traffic),
+            rule_dns: None,
             grant: Some(RuntimeGrant {
                 owner_uid: 1000,
                 boot_id: "boot".into(),

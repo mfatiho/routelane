@@ -837,6 +837,7 @@ fn runtime_activation(names: &RunNames) -> routelane::backend::RuntimeActivation
                 backups: vec![LANE_IDS[2].into()],
                 automatic_failover: true,
                 automatic_addresses: false,
+                rule_dns: false,
             },
             lanes: (0..3)
                 .map(|index| Lane {

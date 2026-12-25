@@ -1,6 +1,15 @@
 # DNS of routed sites through the rule's own connection
 
-Date: 25 Dec 2026. Status: **draft, waiting for the user's approval**. No code written.
+Date: 25 Dec 2026. Status: **approach 1 and its DNS exception approved by the
+user; implemented**. Not yet run against a real systemd-resolved: that needs an
+approved disposable VM (`tests/root/rule_dns_acceptance.sh`).
+
+Settled while implementing: the receipt is a file of its own beside the kernel
+journal; the daemon asks the rule's connection directly, so names need not be
+installed before the preview; the default-route value that RouteLane sets
+explicitly equals the one in effect and stays after cleanup, because
+systemd-resolved can only clear it together with the connection's other DNS
+settings; and the site check asks only the rule's connection too.
 
 ## Why
 

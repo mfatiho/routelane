@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     InterfaceIdentity, KernelPlan, PlanHash, PrimaryDecision, PrivilegedError, ResolutionSnapshot,
-    TopologySnapshot,
+    RuleDnsStatus, TopologySnapshot,
 };
 use crate::domain::{LaneId, Profile, UnmatchedTraffic};
 
@@ -97,6 +97,9 @@ pub struct RuntimeStatus {
     /// `None` for an inactive runtime or older ownership: never a claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmatched_traffic: Option<UnmatchedTraffic>,
+    /// `None` while the armed profile leaves DNS alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_dns: Option<RuleDnsStatus>,
 }
 
 impl Default for RuntimeStatus {
@@ -115,6 +118,7 @@ impl RuntimeStatus {
             last_error: None,
             failback_in_ms: None,
             unmatched_traffic: None,
+            rule_dns: None,
         }
     }
 

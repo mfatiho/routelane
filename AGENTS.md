@@ -32,7 +32,7 @@ Follow existing scoped messages: `feat(routing): ...`, `fix(nftables): ...`, `do
 
 ## Security & Configuration
 
-Never flush global firewall/conntrack state or rewrite foreign routes, DNS, or global tunables. Mutate only validated RouteLane-owned resources. User approval does not replace ownership proof. Never store sudo passwords or secrets. Ubuntu, Debian, and Fedora require separate release validation.
+Never flush global firewall/conntrack state or rewrite foreign routes, DNS, or global tunables. One approved exception for DNS: with `routing.rule_dns` on, the helper adds the names of the authorized profile's site rules to a connection in systemd-resolved's runtime state and removes exactly those; it never writes a DNS server, `/etc/resolv.conf` or a saved connection. Mutate only validated RouteLane-owned resources. User approval does not replace ownership proof. Never store sudo passwords or secrets. Ubuntu, Debian, and Fedora require separate release validation.
 
 ## Permanent Security Rules
 

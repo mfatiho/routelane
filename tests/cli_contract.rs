@@ -296,6 +296,27 @@ async fn status_text_is_bounded_and_human_readable() {
 }
 
 #[tokio::test]
+async fn status_text_names_sites_whose_name_can_leak() {
+    use routelane::backend::{RuleDnsStatus, UncoveredReason, UncoveredSite};
+    let runtime = TempDir::new().unwrap();
+    let mut status = applied_status();
+    status.primary.rule_dns = Some(RuleDnsStatus {
+        uncovered: vec![UncoveredSite {
+            name: "site.example".into(),
+            reason: UncoveredReason::NoServer,
+        }],
+    });
+    serve_once(runtime.path(), |_| {}, Ok(DaemonResult::Status(status))).await;
+
+    let output = run_cli(runtime.path(), &["status"]).await;
+
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "state=Healthy generation=7 applied_profile=work\nprimary phase=Inactive\nrule_dns uncovered=site.example reason=NoServer\n"
+    );
+}
+
+#[tokio::test]
 async fn status_text_reports_preferred_and_effective_exit_per_family() {
     use routelane::backend::{
         FamilyExit, FamilyPair, PrimaryDecision, RuntimePhase, RuntimeStatus,
@@ -781,23 +802,28 @@ async fn local_network_warning_requires_acknowledgement() {
 }
 
 #[tokio::test]
-async fn automatic_addresses_require_acknowledgement() {
-    let runtime = TempDir::new().unwrap();
-    let config = runtime.path().join("profile.json");
+async fn site_options_require_acknowledgement() {
     let site = r#"[{"id":"site","enabled":true,"priority":10,"source":"Any","target":{"Domain":"site.example"},"action":{"Route":"vpn"}}]"#;
-    let document = v4_profile_json("PreserveSystem", site).replace(
-        "\"automatic_failover\":true",
-        "\"automatic_failover\":true,\"automatic_addresses\":true",
-    );
-    write_private(&config, document);
-    let server = serve_sequence(runtime.path(), vec![preview_step("work", vec![])]).await;
+    for (option, disclosure) in [
+        ("automatic_addresses", "automatic addresses"),
+        ("rule_dns", "vpn: site.example"),
+    ] {
+        let runtime = TempDir::new().unwrap();
+        let config = runtime.path().join("profile.json");
+        let document = v4_profile_json("PreserveSystem", site).replace(
+            "\"automatic_failover\":true",
+            &format!("\"automatic_failover\":true,\"{option}\":true"),
+        );
+        write_private(&config, document);
+        let server = serve_sequence(runtime.path(), vec![preview_step("work", vec![])]).await;
 
-    let output = run_cli(runtime.path(), &["apply-profile", config.to_str().unwrap()]).await;
+        let output = run_cli(runtime.path(), &["apply-profile", config.to_str().unwrap()]).await;
 
-    assert_eq!(server.await.unwrap(), 0);
-    assert_eq!(output.status.code(), Some(6));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("automatic addresses"), "stderr: {stderr}");
+        assert_eq!(server.await.unwrap(), 0);
+        assert_eq!(output.status.code(), Some(6), "{option}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(disclosure), "stderr: {stderr}");
+    }
 }
 
 #[tokio::test]

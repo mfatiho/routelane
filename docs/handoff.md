@@ -2,7 +2,17 @@
 
 Güncelleme: 25 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
-## En son kayıt — DNS sızıntısı tasarımı (25 Aralık 2026)
+## En son kayıt — site adını yalnız kuralın bağlantısına sorma (25 Aralık 2026)
+
+- **Onay:** Kullanıcı 1. yaklaşımı ve dar DNS istisnasını onayladı. `AGENTS.md` ve `CLAUDE.md` istisnayı sınırlarıyla yazıyor.
+- **Yapılan:** `routing.rule_dns` (varsayılan kapalı; config 4, IPC 5, runtime 3, journal 3 değişmedi). Root helper, yetkili profildeki kurallı site adlarını kuralın bağlantısına systemd-resolved'da route-only ad olarak ekler; makbuz `/run/routelane/rule-dns.json`. Çekirdek olayında ve 60 saniyede bir denetler. Etkinleştirmede ad yazılamazsa politika değişmez; yedeğe geçiş DNS'e bağlı değildir. Daemon adları aynı bağlantıdan çözer. Arayüzde anahtar, etkinleştirme açıklaması ve uyarı; `routelanectl status` satırı var.
+- **Kod:** `src/backend/rule_dns.rs`, `src/dns/links.rs`; plan `docs/superpowers/plans/2026-12-25-rule-dns.md`.
+- **Kanıt (yalnız rootless):** `cargo test --all-targets` 766 geçti, 0 başarısız, 5 atlandı; GTK smoke, iki Clippy kümesi, fmt temiz. systemd-resolved çağrıları sahte bir D-Bus sunucusuna karşı sınandı; bu makinenin gerçek servisi yalnız okundu.
+- **NOT VERIFIED:** gerçek systemd-resolved'a yazma, NetworkManager'ın adları silmesi ve geri ekleme süresi, `UsePrimary` altında DNS sorgusu, helper sandbox'ı. Bunun betiği `tests/root/rule_dns_acceptance.sh` yazıldı, hiç çalıştırılmadı. Bağımsız inceleme yapılmadı.
+- **Bilinen sınırlar:** kuralın bağlantısı yokken ad diğerine sorulur; tarayıcının güvenli DNS'i kapsam dışıdır; temizlikten sonra bağlantının “varsayılan DNS” değeri aynı değerle açıkça ayarlı kalır; yanıt vermeyen systemd-resolved helper kilidini çağrı başına en çok 2 saniye tutabilir.
+- **Sonraki adım:** Tek kullanımlık VM onayı (güvenlik düzeltmeleri, otomatik adresler ve bu özellik birlikte), sonra paket. Ardından kota koruması.
+
+## Önceki kayıt — DNS sızıntısı tasarımı (25 Aralık 2026)
 
 - **Bulgu:** Canlı makinede, kuralı VINN olan 24 adın 22'sinin DNS yanıtı Ethernet'ten geldi. VINN hattının “Bağlantı kesilirse” ayarı “Ana bağlantıyı kullan” ve yedeği Ethernet; kesintide trafik de Ethernet'e geçer.
 - **Tasarım taslağı:** `docs/superpowers/specs/2026-12-25-rule-dns-design.md`. Kullanıcı onayı bekliyor; kod yazılmadı. “Sistem DNS'ine dokunma” değişmezine dar bir istisna ister; onaysız uygulanamaz.

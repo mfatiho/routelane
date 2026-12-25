@@ -53,6 +53,7 @@ impl From<ProfileV3> for Profile {
                 backups: old.routing.backups,
                 automatic_failover: old.routing.automatic_failover,
                 automatic_addresses: false,
+                rule_dns: false,
             },
         }
     }

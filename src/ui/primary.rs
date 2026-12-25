@@ -2,6 +2,8 @@
 //! a manual primary change, and the Overview's saved-versus-effective model.
 //! Pure logic; widgets live in `connections.rs` and `overview.rs`.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use routelane::backend::{FamilyExit, RoutingPreview, RoutingWarning, RuntimePhase};
 use routelane::domain::{
     validate_profile, LaneId, PrimarySelection, Profile, ProfileId, RoutingPolicy, UnmatchedTraffic,
@@ -65,6 +67,7 @@ pub fn validate_primary_draft(
         backups: draft.backups.clone(),
         automatic_failover: draft.automatic_failover,
         automatic_addresses: profile.routing.automatic_addresses,
+        rule_dns: profile.routing.rule_dns,
     };
     validate_profile(&candidate)
         .map_err(|error| PrimaryEditError::Invalid(format!("{error:?}")))?;
@@ -185,6 +188,8 @@ pub enum ActivationReason {
     UsePrimary,
     /// New addresses of routed sites join their rules without asking.
     AutomaticAddresses,
+    /// Site names join the system's DNS routing (`Profile::site_connections`).
+    RuleDns(BTreeMap<Option<LaneId>, BTreeSet<String>>),
     Warning(RoutingWarning),
 }
 
@@ -202,6 +207,12 @@ pub fn activation_reasons(
     }
     if profile.routing.automatic_addresses && profile.rules.iter().any(|rule| rule.routes_site()) {
         reasons.push(ActivationReason::AutomaticAddresses);
+    }
+    if profile.routing.rule_dns {
+        let connections = profile.site_connections();
+        if !connections.is_empty() {
+            reasons.push(ActivationReason::RuleDns(connections));
+        }
     }
     reasons.extend(
         preview
@@ -522,5 +533,51 @@ mod tests {
         );
         let edited = validate_primary_draft(&current, &PrimaryDraft::of(&current)).unwrap();
         assert!(edited.routing.automatic_addresses);
+    }
+
+    #[test]
+    fn dns_routing_is_disclosed_with_every_site_and_its_connection() {
+        use routelane::domain::{Rule, RuleAction, RuleSource, RuleTarget};
+        let mut current = profile();
+        current.routing.primary = PrimarySelection::Lane(current.lanes[0].id.clone());
+        let route = |lane: usize| RuleAction::Route(current.lanes[lane].id.clone());
+        let rules = [
+            ("b.example", route(1)),
+            ("a.example", route(1)),
+            ("shut.example", RuleAction::Block),
+            ("follows.example", RuleAction::Direct),
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|((name, action), priority)| Rule {
+            id: name.into(),
+            enabled: true,
+            priority,
+            source: RuleSource::Any,
+            target: RuleTarget::Domain(name.into()),
+            action,
+        })
+        .collect();
+        current.rules = rules;
+        let preview = RoutingPreview {
+            policy_hash: routelane::backend::policy_hash(
+                &current,
+                &routelane::backend::ResolutionSnapshot::empty(),
+            ),
+            warnings: vec![],
+        };
+        assert!(activation_reasons(&current, false, &preview).is_empty());
+        current.routing.rule_dns = true;
+        let [first, second] = [0, 1].map(|lane| Some(current.lanes[lane].id.clone()));
+        let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(
+            activation_reasons(&current, false, &preview),
+            vec![ActivationReason::RuleDns(BTreeMap::from([
+                (first, names(&["follows.example"])),
+                (second, names(&["a.example", "b.example"])),
+            ]))]
+        );
+        let edited = validate_primary_draft(&current, &PrimaryDraft::of(&current)).unwrap();
+        assert!(edited.routing.rule_dns);
     }
 }

@@ -156,6 +156,18 @@ fn acknowledgement_reasons(
                 .to_owned(),
         );
     }
+    if profile.routing.rule_dns {
+        for (lane, sites) in profile.site_connections() {
+            let lane = lane
+                .as_ref()
+                .map_or("the system's default connection", |id| id.as_str());
+            let sites = sites.into_iter().collect::<Vec<_>>();
+            reasons.push(format!(
+                "rule DNS adds site names to the system's DNS routing, so only this connection is asked for them: {lane}: {}",
+                sites.join(", ")
+            ));
+        }
+    }
     let total = preview.warnings.len();
     for warning in preview.warnings.iter().take(LISTED_WARNINGS) {
         reasons.push(match warning {
@@ -347,7 +359,7 @@ fn format_result(result: DaemonResult, output: OutputFormat) -> Result<String, C
                 .as_ref()
                 .map(|id| id.as_str())
                 .unwrap_or("-"),
-            primary_summary(&status.primary)
+            primary_summary(&status.primary) + &uncovered_names(&status.primary)
         ))),
         (OutputFormat::StatusJson, DaemonResult::Status(status)) => serde_json::to_string(&status)
             .map_err(|error| CliError::daemon(format!("IPC_JSON_ENCODE_FAILED: {error}"))),
@@ -428,6 +440,21 @@ fn primary_summary(primary: &routelane::backend::RuntimeStatus) -> String {
         family(&decision.preferred.v4, &decision.effective.v4),
         family(&decision.preferred.v6, &decision.effective.v6),
     )
+}
+
+/// One line per site whose name may be asked on another connection.
+fn uncovered_names(primary: &routelane::backend::RuntimeStatus) -> String {
+    primary
+        .rule_dns
+        .iter()
+        .flat_map(|dns| &dns.uncovered)
+        .map(|site| {
+            format!(
+                "\nrule_dns uncovered={} reason={:?}",
+                site.name, site.reason
+            )
+        })
+        .collect()
 }
 
 fn bounded(message: &str) -> String {
