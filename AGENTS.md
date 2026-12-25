@@ -33,3 +33,15 @@ Follow existing scoped messages: `feat(routing): ...`, `fix(nftables): ...`, `do
 ## Security & Configuration
 
 Never flush global firewall/conntrack state or rewrite foreign routes, DNS, or global tunables. Mutate only validated RouteLane-owned resources. User approval does not replace ownership proof. Never store sudo passwords or secrets. Ubuntu, Debian, and Fedora require separate release validation.
+
+## Permanent Security Rules
+
+These rules apply to every change and to every security review.
+
+1. **Every way into the root helper is authorized or reviewed.** A helper D-Bus method asks Polkit before it parses input, observes the kernel or changes anything. A method without that question needs a stated reason, its own caller check, and an entry in `tests/security_contract.rs`.
+2. **Act only for the caller.** Resolve the caller's UID from the bus, never from the request. Do not move, change or reveal what belongs to another user; broadcasts carry no policy details. Calls without a Polkit question take a `caller_turn`, so one user cannot block others.
+3. **Treat outside text as data.** Bound the size before parsing. Escape connection, site and file names for the place they are shown: GTK markup, notifications, terminal output. Never build a shell command or an nftables rule from unvalidated text.
+4. **No known vulnerable dependency.** `cargo audit` must pass; CI runs it on every change and weekly. Fix a finding by updating; do not add an ignore entry without the user's approval and a written reason.
+5. **A fix needs a regression test that failed first**, for the right reason. Never weaken or delete a security test to make a change pass.
+6. **Before calling security work finished**, check every item: helper methods and callers, files and permissions, process handling, outside text, dependencies, service and package files, and the open risks in `docs/handoff.md` section 8. Run the full suite, both Clippy feature sets and `cargo audit`, and run the kernel and system-bus tests in an approved disposable VM.
+7. **Report honestly.** Never report that all vulnerabilities are closed: a review can only say what was checked, what was fixed, what stays open and what is NOT VERIFIED. Record that in `docs/handoff.md`.

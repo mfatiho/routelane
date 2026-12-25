@@ -2,7 +2,34 @@
 
 Güncelleme: 25 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
-## En son kayıt — sitelerin yeni adresleri otomatik eklenir (25 Aralık 2026)
+## En son kayıt — güvenlik incelemesi ve kalıcı kurallar (25 Aralık 2026)
+
+Kapsam: root helper'ın bütün D-Bus yöntemleri ve çağıranları, günlük ve yapılandırma dosyaları, süreç devralma, kullanıcı soketi, dışarıdan gelen metinler, servis/paket dosyaları, bağımlılıklar. Bağımsız inceleme yapılmadı; bu kayıt “hiç açık kalmadı” anlamına gelmez.
+
+**Kapatılanlar** (her birinin testi önce başarısız oldu; servis kısıtları, dosya grubu ve kabul betiği hariç):
+
+- **Başkasının kuralları görünüyordu:** `Inspect` parola istemez ve her yerel kullanıcıya tüm planı (site adresleri, uygulama kuralları) veriyordu. Artık kurallar yalnız yetkinin sahibine ve root'a gösterilir (`InspectResponse::visible_to`); diğerleri kuralsız ama kendi içinde tutarlı bir yanıt alır, yetkili kapatma çalışmaya devam eder. `RuntimeChanged` yayını yalnız nesil ve durum taşır.
+- **Yedeğe geçiş geciktirilebiliyordu:** Parolasız çağrılar sınırsız sıraya girip helper kilidini tutabiliyordu. Her kullanıcının aynı anda tek çağrısı işlenir (`caller_turn`).
+- **`ExtendAddresses` sahibini geç denetliyordu:** Yabancı kullanıcı ağ okuması yaptırıp izleyiciyi uyandırabiliyordu. Sahiplik artık istek çözümlenmeden önce denetlenir.
+- **Süreç devralma:** Helper, sürecin çağırana ait olduğuna bakmıyordu; yetkili bir istek başka kullanıcının veya sistemin sürecini taşıyabiliyordu. Dört UID'nin hepsi çağıranınki olmalı. Uygulama cgroup'unun grubu root'ta kalır.
+- **Dış metin:** Bağlantı adı bildirimlere biçimlendirme, profil adları terminale denetim kodu sokabiliyordu; ikisi de etkisizleştirilir.
+- **`serde_json` 1.0.157:** RUSTSEC-2026-0649/0650/0659. Gerekli özellikler kapalı olduğundan RouteLane'de ulaşılamıyordu.
+- **Helper servisi:** `LockPersonality`, `MemoryDenyWriteExecute`, `RestrictRealtime`, `RestrictSUIDSGID`, `SystemCallArchitectures=native`.
+
+**Kalıcı kural:** `AGENTS.md` “Permanent Security Rules”; `tests/security_contract.rs` yeni bir helper yönteminin gözden geçirilmeden eklenmesini engeller; `.github/workflows/security.yml` her değişiklikte ve haftalık `cargo audit` çalıştırır (henüz push edilmedi, CI'da çalışmadı).
+
+**Açık kalanlar:**
+
+- Otomatik adres eklemede helper, adresin gerçekten o siteye ait olduğunu doğrulayamaz (kullanıcının kabul ettiği A seçeneği, varsayılan kapalı).
+- §8'deki çekirdek riskleri bu incelemede yeniden sınanmadı.
+- `glib` 0.16 (RUSTSEC-2024-0429) GTK sürümüne kilitli; etkilenen `VariantStrIter` kullanılmıyor. `proc-macro-error`, `zvariant`, `zvariant_derive`, `zbus_names` artık ayrı paket olarak sürdürülmüyor; bilinen açıkları yok. İleride zbus 6'ya geçiş gerekir.
+- Helper bütün root yeteneklerine sahip; `CapabilityBoundingSet` ancak VM'de denenerek daraltılmalı.
+
+**Yerel doğrulama:** 741 test geçti, 4 atlandı; izole GTK, biçim ve iki özellik kümesinde Clippy geçti. Bağımlılıklar RustSec listesiyle yerelde karşılaştırıldı (`cargo audit` kurulu değil).
+**NOT VERIFIED:** gerçek D-Bus/Polkit, gerçek çekirdek, ek servis kısıtları altında kural yazma. `tests/root/system_bus_acceptance.sh` yabancı kullanıcı denetimleriyle genişletildi, çalıştırılmadı.
+**Sonraki adım:** Kullanıcı onaylarsa tek kullanımlık VM'de kabul betiği ve kök testleri; geçmeden paket vermeyin.
+
+## Önceki kayıt — sitelerin yeni adresleri otomatik eklenir (25 Aralık 2026)
 
 Tasarım ve kabul edilen risk: `docs/superpowers/specs/2026-12-25-automatic-addresses-design.md`. Sınırı kullanıcı onayladı (A seçeneği).
 
