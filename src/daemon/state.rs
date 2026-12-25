@@ -1,5 +1,5 @@
 use crate::backend::{AppliedKernelState, RuntimeStatus};
-use crate::domain::{HealthState, Profile};
+use crate::domain::Profile;
 use crate::health::{Diagnostic, HealthReport};
 use crate::ipc::{DaemonStatus, IpcError};
 
@@ -31,13 +31,10 @@ impl DaemonState {
         }
     }
 
+    /// Lists the DNS observation beside the health report. Health itself only
+    /// says whether the kernel matches the plan, so its state is unchanged.
     pub(crate) fn with_dns_warning(&self, mut health: HealthReport) -> HealthReport {
-        if let Some(warning) = &self.dns_warning {
-            if health.state == HealthState::Healthy {
-                health.state = HealthState::Degraded;
-            }
-            health.diagnostics.push(warning.clone());
-        }
+        health.diagnostics.extend(self.dns_warning.clone());
         health
     }
 
@@ -53,6 +50,34 @@ impl DaemonState {
                 .map(|applied| applied.plan().profile_id.clone()),
             last_error: self.last_error.clone(),
             primary: self.primary.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::HealthState;
+    use crate::health::{DiagnosticCode, DiagnosticSubject, Severity};
+
+    /// Health reports whether the kernel matches the plan. A DNS observation
+    /// is listed beside it and never turns working routing into a fault.
+    #[test]
+    fn a_dns_warning_is_listed_without_degrading_health() {
+        let mut state = DaemonState::new(None);
+        state.dns_warning = Some(Diagnostic::new(
+            DiagnosticCode::DnsAnswersChanged,
+            "",
+            "",
+            Severity::Warning,
+            DiagnosticSubject::Policy,
+            None,
+        ));
+        for health in [HealthState::Healthy, HealthState::Failed] {
+            state.health = HealthReport::from_parts(health, Default::default(), vec![]);
+            let reported = state.status().health;
+            assert_eq!(reported.state, health);
+            assert_eq!(reported.diagnostics.len(), 1);
         }
     }
 }

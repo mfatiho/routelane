@@ -150,7 +150,7 @@ const UX_TR: UxTexts = UxTexts {
     no_matches: "Aramanızla eşleşen sonuç yok.", save: "Kaydet", edit: "Düzenle", more: "Diğer işlemler", refresh: "Durumu yenile",
     reapply: "Yeniden uygula", checking: "Durum kontrol ediliyor", unknown: "Durum doğrulanamıyor", last_known: "Son bilinen durum",
     preview_stale: "Önizleme artık güncel değil. Değişiklikleri yeniden önizleyip uygulayın.",
-    dns_changed: "DNS adresleri değişti. Etkin kurallar hâlâ önceki adresleri kullanıyor.",
+    dns_changed: "Yeni DNS adresi etkin kurallarda yok. Bu adrese giden trafik seçtiğiniz bağlantıyı kullanmayabilir.",
     dns_lookup_failed: "DNS sorgusu başarısız oldu. Mevcut kurallar korundu. Sorgu yeniden denenecek.",
     applying: "Yönlendirme uygulanıyor", closing: "Yönlendirme kapatılıyor", starting: "Uygulama başlatılıyor", adopting: "Çalışan süreçlere uygulanıyor",
     saving: "Kaydediliyor", saved_inactive: "Kaydedildi — yönlendirme kapalı", saved_unapplied: "Kaydedilen değişiklikler henüz doğrulanmış etkin planla eşleşmiyor",
@@ -167,7 +167,7 @@ const UX_TR: UxTexts = UxTexts {
     missing_interface: "Seçili ağ arayüzü bulunamadı", gateway_issue: "Bağlantının ağ geçidi doğrulanamadı", conflict: "Yönlendirme kaynakları dikkat gerektiriyor",
     nft_issue: "Yerel yönlendirme kuralları doğrulanamadı", rolled_back: "Önceki yönlendirme planına dönüldü",
     unsupported_target: "Bu hedef türü henüz desteklenmiyor. Alan adı, IP, CIDR veya * kullanın.",
-    remove_impact: "Bu bağlantıya atanmış tanımlar da silinecek", snapshot_help: "Alan adı kuralları uygulama anındaki DNS adreslerini kullanır. Tarayıcının farklı DNS yanıtları veya değişen CDN adresleri eşleşmeyebilir. Sağlık kontrolü web sitesinin açıldığını kanıtlamaz.",
+    remove_impact: "Bu bağlantıya atanmış tanımlar da silinecek", snapshot_help: "Alan adı kuralları uygulama anındaki DNS adreslerini kullanır. Yeniden uyguladığınızda, son uygulamadan beri görülen adresler de eklenir. Tarayıcının farklı DNS yanıtları veya değişen CDN adresleri eşleşmeyebilir. Sağlık kontrolü web sitesinin açıldığını kanıtlamaz.",
 };
 
 const UX_EN: UxTexts = UxTexts {
@@ -217,7 +217,7 @@ const UX_EN: UxTexts = UxTexts {
     no_matches: "No results match your search.", save: "Save", edit: "Edit", more: "More actions", refresh: "Refresh status",
     reapply: "Reapply", checking: "Checking status", unknown: "Status cannot be verified", last_known: "Last known state",
     preview_stale: "The preview is out of date. Preview the changes again before applying them.",
-    dns_changed: "DNS addresses changed. Active rules still use the previous addresses.",
+    dns_changed: "A new DNS address is not in the active rules. Traffic to it may not use the connection you chose.",
     dns_lookup_failed: "DNS lookup failed. Current rules were kept. RouteLane will retry the lookup.",
     applying: "Applying routing", closing: "Disabling routing", starting: "Starting application", adopting: "Applying to running processes",
     saving: "Saving", saved_inactive: "Saved — routing is disabled", saved_unapplied: "Saved changes have not been verified against the active plan",
@@ -234,7 +234,7 @@ const UX_EN: UxTexts = UxTexts {
     missing_interface: "The selected network interface is unavailable", gateway_issue: "The connection gateway could not be verified", conflict: "Routing resources need attention",
     nft_issue: "Local routing rules could not be verified", rolled_back: "The previous routing plan was restored",
     unsupported_target: "This target type is not supported yet. Use a domain, IP, CIDR or *.",
-    remove_impact: "Definitions assigned to this connection will also be removed", snapshot_help: "Domain rules use DNS addresses resolved when applying. Different browser DNS answers or changing CDN addresses may not match. Health checks do not prove that a website loads.",
+    remove_impact: "Definitions assigned to this connection will also be removed", snapshot_help: "Domain rules use DNS addresses resolved when applying. Reapplying also adds the addresses seen since the last apply. Different browser DNS answers or changing CDN addresses may not match. Health checks do not prove that a website loads.",
 };
 
 /// Primary connection and automatic failover copy.

@@ -147,6 +147,13 @@ fn attention_items(profile: &Profile, session: &UiSession, texts: Texts) -> Atte
                     .unwrap_or(id.as_str()),
                 _ => texts.health_title,
             };
+            let subject = match diagnostic.domains.as_slice() {
+                [] => subject.to_owned(),
+                [first, second, rest @ ..] if !rest.is_empty() => {
+                    format!("{first}, {second} +{}", rest.len())
+                }
+                domains => domains.join(", "),
+            };
             result.items.push(AttentionItem {
                 text: format!("{subject}: {summary}"),
                 action: match diagnostic.code {
@@ -1035,6 +1042,53 @@ pub(crate) mod tests {
                     .items
                     .iter()
                     .any(|item| item.action == AttentionAction::Reapply));
+            }
+        }
+    }
+
+    #[test]
+    fn dns_attention_names_the_affected_domains() {
+        let profile = profile();
+        let mut session = applied_session(&profile);
+        for (domains, expected) in [
+            (vec!["one.example"], "one.example: "),
+            (
+                vec!["one.example", "two.example"],
+                "one.example, two.example: ",
+            ),
+            (
+                vec![
+                    "one.example",
+                    "two.example",
+                    "three.example",
+                    "four.example",
+                ],
+                "one.example, two.example +2: ",
+            ),
+        ] {
+            let mut status = session.confirmed_status().unwrap().clone();
+            status.event_sequence += 1;
+            status.health = HealthReport::failure(
+                HealthState::Healthy,
+                DiagnosticCode::DnsAnswersChanged,
+                DiagnosticSubject::Policy,
+                "DNS",
+                "lookup",
+                None,
+            );
+            status.health.diagnostics[0].domains = domains.into_iter().map(Into::into).collect();
+            session.handle_daemon(DaemonToUi::Snapshot {
+                epoch: 1,
+                status,
+                profiles: vec![profile.clone()],
+            });
+            for texts in [Language::Tr.texts(), Language::En.texts()] {
+                let attention = attention_items(&profile, &session, texts);
+                assert_eq!(attention.items.len(), 1);
+                assert_eq!(
+                    attention.items[0].text,
+                    format!("{expected}{}", texts.ux.dns_changed)
+                );
             }
         }
     }

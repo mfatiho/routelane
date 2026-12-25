@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use routelane::backend::{
-    compile_profile, policy_hash, CleanupResponse, FamilyExit, InspectResponse, KernelPlan,
-    KernelSnapshot, OrphanRecoveryResponse, ResolutionSnapshot, RestoreResponse, RuntimeActivation,
-    RuntimeApplyResponse, RuntimeGrant, RuntimePhase, RuntimeStatus, SnapshotInput,
-    TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
+    compile_profile, policy_hash, CleanupResponse, CompiledTarget, FamilyExit, InspectResponse,
+    KernelPlan, KernelSnapshot, OrphanRecoveryResponse, ResolutionSnapshot, RestoreResponse,
+    RuntimeActivation, RuntimeApplyResponse, RuntimeGrant, RuntimePhase, RuntimeStatus,
+    SnapshotInput, TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
 };
 use routelane::daemon::{
     ConfigRepository, DaemonError, DaemonService, PrivilegedHelperClient, ResolutionProvider,
@@ -308,7 +308,9 @@ fn service<H: PrivilegedHelperClient>(helper: H, config: MemoryConfig) -> Arc<Se
     Arc::new(DaemonService::new(EmptyTopology, NoResolutions, helper, config).unwrap())
 }
 
-async fn status<H: PrivilegedHelperClient>(service: &Service<H>) -> DaemonStatus {
+async fn status<R: ResolutionProvider, H: PrivilegedHelperClient>(
+    service: &DaemonService<EmptyTopology, R, H, MemoryConfig>,
+) -> DaemonStatus {
     let response = service
         .handle(DaemonEnvelope::new("status", DaemonRequest::GetStatus))
         .await;
@@ -385,6 +387,145 @@ async fn preview_pins_dns_and_later_changes_warn_without_reauthorizing() {
         assert_eq!(status.generation, 1);
     }
     assert_eq!(helper.0.lock().unwrap().activations, 1);
+}
+
+type Addresses = Vec<&'static str>;
+
+/// Scripted answers per rule.
+#[derive(Clone, Default)]
+struct Answers(Arc<Mutex<Vec<(&'static str, Addresses)>>>);
+
+#[async_trait]
+impl ResolutionProvider for Answers {
+    async fn snapshot(&self, _: &Profile) -> Result<ResolutionSnapshot, DaemonError> {
+        let mut snapshot = ResolutionSnapshot::empty();
+        for (rule, addresses) in self.0.lock().unwrap().iter() {
+            let addresses = addresses.iter().map(|a| a.parse().unwrap()).collect();
+            snapshot.insert((*rule).into(), addresses);
+        }
+        Ok(snapshot)
+    }
+}
+
+#[tokio::test]
+async fn dns_warning_names_only_domains_with_unrouted_addresses() {
+    use routelane::health::DiagnosticCode;
+    let answers = Answers::default();
+    let set = |one: &[&'static str], two: &[&'static str]| {
+        *answers.0.lock().unwrap() = vec![("one", one.to_vec()), ("two", two.to_vec())];
+    };
+    set(
+        &["192.0.2.1/32", "192.0.2.2/32", "2001:db8::1/128"],
+        &["192.0.2.2/32"],
+    );
+    let service = DaemonService::new(
+        EmptyTopology,
+        answers.clone(),
+        RuntimeHelper::default(),
+        MemoryConfig::default(),
+    )
+    .unwrap();
+    let mut profile = profile();
+    let rule = profile.rules.remove(0);
+    for (id, domain) in [("one", "one.example"), ("two", "two.example")] {
+        profile.rules.push(Rule {
+            id: id.into(),
+            target: RuleTarget::Domain(domain.into()),
+            ..rule.clone()
+        });
+    }
+    service.apply_profile(profile).await.unwrap();
+
+    // Fewer addresses, or one another rule already treats the same way, still
+    // follow the active rules.
+    for (one, two) in [
+        (vec!["192.0.2.1/32"], vec!["192.0.2.2/32"]),
+        (vec!["192.0.2.2/32"], vec!["192.0.2.1/32"]),
+    ] {
+        set(&one, &two);
+        service.check_domain_answers().await;
+        assert_eq!(status(&service).await.health.diagnostics, vec![]);
+    }
+
+    set(&["192.0.2.1/32"], &["192.0.2.2/32", "192.0.2.9/32"]);
+    service.check_domain_answers().await;
+    let health = status(&service).await.health;
+    let [warning] = health.diagnostics.as_slice() else {
+        panic!("expected one warning: {health:?}");
+    };
+    assert_eq!(warning.code, DiagnosticCode::DnsAnswersChanged);
+    assert_eq!(warning.domains, ["two.example"]);
+    assert!(warning.technical_detail.contains("192.0.2.9"));
+    assert!(!warning.technical_detail.contains("192.0.2.2"));
+
+    set(&["192.0.2.1/32"], &["192.0.2.2/32"]);
+    service.check_domain_answers().await;
+    assert_eq!(status(&service).await.health.diagnostics, vec![]);
+}
+
+/// Two DNS servers that disagree about a name must not make every reapply
+/// pointless: the next approved preview covers what was seen since the last.
+#[tokio::test]
+async fn reapplying_covers_the_addresses_seen_since_the_last_apply() {
+    let answers = Answers::default();
+    let set = |addresses: &[&'static str]| {
+        *answers.0.lock().unwrap() = vec![("deny-example", addresses.to_vec())];
+    };
+    let service = DaemonService::new(
+        EmptyTopology,
+        answers.clone(),
+        RuntimeHelper::default(),
+        MemoryConfig::default(),
+    )
+    .unwrap();
+    let mut profile = profile();
+    profile.rules[0].target = RuleTarget::Domain("example.org".into());
+    let apply = || async {
+        let preview = service.preview_profile(profile.clone()).await.unwrap();
+        let approved = preview.policy_hash;
+        let request = DaemonRequest::ApplyPreviewed {
+            profile: profile.clone(),
+            preview: Box::new(preview),
+        };
+        let response = service.handle(DaemonEnvelope::new("apply", request)).await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let state = service.state().await;
+        assert_eq!(state.primary.grant.unwrap().policy_hash, approved);
+        let mut targets = Vec::new();
+        for rule in &state.applied.unwrap().plan().rules {
+            if let CompiledTarget::Network(network) = &rule.target {
+                targets.push(network.to_string());
+            }
+        }
+        targets.sort();
+        targets
+    };
+    let warned = || async {
+        service.check_domain_answers().await;
+        !status(&service).await.health.diagnostics.is_empty()
+    };
+
+    set(&["192.0.2.1/32"]);
+    assert_eq!(apply().await, ["192.0.2.1/32"]);
+    // A captive portal's private answer is reported but never remembered.
+    set(&["10.0.0.1/32"]);
+    assert!(warned().await);
+    set(&["192.0.2.2/32"]);
+    assert!(warned().await);
+    // Observing alone extends nothing.
+    assert_eq!(service.state().await.generation, 1);
+
+    set(&["192.0.2.1/32"]);
+    assert_eq!(apply().await, ["192.0.2.1/32", "192.0.2.2/32"]);
+    set(&["192.0.2.2/32"]);
+    assert!(!warned().await);
+
+    set(&["192.0.2.3/32"]);
+    assert!(warned().await);
+    // Turning routing off forgets everything.
+    service.deactivate().await.unwrap();
+    set(&["192.0.2.4/32"]);
+    assert_eq!(apply().await, ["192.0.2.4/32"]);
 }
 
 #[tokio::test]

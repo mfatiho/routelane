@@ -33,6 +33,7 @@ use crate::ipc::{
     IPC_PROTOCOL_VERSION,
 };
 
+use super::observed::ObservedAnswers;
 use super::DaemonState;
 use crate::config::Language;
 use crate::usage::{
@@ -210,6 +211,7 @@ where
     reconciliation_attempts: AtomicU64,
     topology: T,
     resolutions: R,
+    observed: Mutex<ObservedAnswers>,
     helper: H,
     config: C,
     events: broadcast::Sender<DaemonEvent>,
@@ -235,6 +237,7 @@ where
             reconciliation_attempts: AtomicU64::new(0),
             topology,
             resolutions,
+            observed: Mutex::default(),
             helper,
             config,
             events,
@@ -627,7 +630,8 @@ where
         validate_profile(&profile)
             .map_err(|error| DaemonError::validation(format!("{error:?}")))?;
         self.require_helper_protocol().await?;
-        let resolutions = self.resolutions.snapshot(&profile).await?;
+        let answers = self.resolutions.snapshot(&profile).await?;
+        let resolutions = self.with_observed_answers(&profile, answers).await;
         // Refuse here what the helper would refuse after authorization.
         if let Err(PlanError::ApplicationBlockConflict { steering, block }) =
             check_application_blocks(&profile, &resolutions)
@@ -652,6 +656,27 @@ where
             resolutions,
         });
         Ok(preview)
+    }
+
+    /// Adds the addresses seen since the last apply, which this preview then
+    /// submits for approval. While routing is off there is no such apply.
+    async fn with_observed_answers(
+        &self,
+        profile: &Profile,
+        answers: ResolutionSnapshot,
+    ) -> ResolutionSnapshot {
+        let active = self.state.lock().await.applied.is_some();
+        let mut observed = self.observed.lock().await;
+        if !active {
+            observed.forget();
+        }
+        observed.record(profile, &answers);
+        let extended = observed.extend(profile, &answers);
+        // A remembered address must never refuse a profile that is fine now.
+        if check_application_blocks(profile, &extended).is_err() {
+            return answers;
+        }
+        extended
     }
 
     async fn observe_preview(
@@ -881,6 +906,7 @@ where
             let mut state = self.state.lock().await;
             state.applied = Some(AppliedKernelState::from_plan(&verified.plan));
             state.applied_profile = Some(profile);
+            self.observed.lock().await.applied();
             state.dns_warning = None;
             state.generation = verified.plan.generation;
             state.health = verified.health.clone();
@@ -964,9 +990,10 @@ where
 
     /// Observe DNS rotation without silently extending the authorized IPs.
     pub async fn check_domain_answers(&self) {
-        let (profile, generation, policy) = {
+        let (profile, plan, generation, policy) = {
             let state = self.state.lock().await;
-            let (Some(profile), Some(grant)) = (&state.applied_profile, &state.primary.grant)
+            let (Some(profile), Some(applied), Some(grant)) =
+                (&state.applied_profile, &state.applied, &state.primary.grant)
             else {
                 return;
             };
@@ -978,19 +1005,42 @@ where
             {
                 return;
             }
-            (profile.clone(), state.generation, grant.policy_hash)
+            (
+                profile.clone(),
+                applied.plan().clone(),
+                state.generation,
+                grant.policy_hash,
+            )
         };
         // Never hold the mutation lock during host resolution.
         let warning = match self.resolutions.snapshot(&profile).await {
-            Ok(answers) if policy_hash(&profile, &answers) == policy => None,
-            Ok(_) => Some(Diagnostic::new(
-                DiagnosticCode::DnsAnswersChanged,
-                "Domain addresses changed",
-                "Current DNS answers differ from the authorized routing snapshot.",
-                Severity::Warning,
-                DiagnosticSubject::Policy,
-                Some(SuggestedAction::new("Preview and reapply the profile.")),
-            )),
+            Ok(answers) => {
+                self.observed.lock().await.record(&profile, &answers);
+                // Rotating answers that the active rules still cover change
+                // nothing; only an address outside them is worth a notice.
+                let unrouted = plan.unrouted_domain_addresses(&profile, &answers);
+                (!unrouted.is_empty()).then(|| {
+                    let detail = unrouted
+                        .iter()
+                        .map(|(domain, addresses)| {
+                            let addresses = addresses
+                                .iter()
+                                .map(|address| address.addr().to_string())
+                                .collect::<Vec<_>>();
+                            format!("{domain}: {}", addresses.join(", "))
+                        })
+                        .collect::<Vec<_>>();
+                    Diagnostic::new(
+                        DiagnosticCode::DnsAnswersChanged,
+                        "Current addresses are not in the active rules",
+                        detail.join("\n"),
+                        Severity::Warning,
+                        DiagnosticSubject::Policy,
+                        Some(SuggestedAction::new("Preview and reapply the profile.")),
+                    )
+                    .about_domains(unrouted.into_keys().collect())
+                })
+            }
             Err(_) => Some(Diagnostic::new(
                 DiagnosticCode::DnsLookupFailed,
                 "Domain lookup failed",

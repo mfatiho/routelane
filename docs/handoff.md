@@ -1,8 +1,19 @@
 # RouteLane — geliştirici devir belgesi
 
-Güncelleme: 24 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
+Güncelleme: 25 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
-## En son kayıt — durum takibi düzeltmeleri (24 Aralık 2026)
+## En son kayıt — sürekli gelen DNS uyarısı (25 Aralık 2026)
+
+Kullanıcı 0.1.3'ü kurdu; “DNS adresleri değişti” uyarısı her yeniden uygulamadan sonra geri geliyordu. Commit atılmadı.
+
+- **Kök neden:** `check_domain_answers` bütün alan adlarının yanıtını tek özetle karşılaştırıyordu; bir adresin eksilmesi bile uyarı üretip durumu `Degraded` yapıyordu. Tetikleyici tek alan adıydı: iki bağlantının DNS sunucusu ona farklı yanıt veriyor (biri engelleme sayfası) ve sistem çözümleyicisi ikisi arasında geçiş yapıyor.
+- **Düzeltme:** Uyarı yalnız etkin planın istenen bağlantıya göndermediği yeni adreste çıkar (`KernelPlan::unrouted_domain_addresses`), alan adını gösterir (`Diagnostic.domains`, eski istemcilerle uyumlu isteğe bağlı alan) ve sağlık durumunu değiştirmez. IPC ve helper sürümleri, onaylanan adresler ve çekirdek politikası değişmedi.
+- **Paketleme:** Silinmiş `Cargo.lock` git'teki halinden geri kondu, yalnız RouteLane sürümü 0.1.3 yapıldı.
+- **Görülen adresler (kullanıcı onayladı):** Yeniden uygulama önizlemesi, son uygulamadan beri aynı alan adları için görülen genel (public) adresleri de içerir (`src/daemon/observed.rs`). Adresler yalnız bellekte, alan adı başına en çok 32; özel/yerel yanıtlar saklanmaz; yönlendirme kapatılınca unutulur. Kendiliğinden hiçbir şey uygulanmaz: onay yine önizlemenin `policy_hash` değerine bağlıdır.
+- **Sınır:** DNS engelleme sayfasının adresini verdiğinde site yine açılmaz; bu RouteLane'in çözdüğü bir konu değildir.
+- **Yerel doğrulama:** 691 test geçti, 4 atlandı; izole GTK, özel D-Bus NetworkManager, biçim ve iki özellik kümesinde Clippy geçti. Yeni daemon kurulup gerçek oturumda denenmedi: NOT VERIFIED.
+
+## Önceki kayıt — durum takibi düzeltmeleri (24 Aralık 2026)
 
 Kullanıcının onayıyla denetimin üç açık bulgusu aynı çalışma ağacında düzeltildi; commit atılmadı. Her biri önce başarısız olan testle yazıldı. IPC, helper protokolü ve günlük şeması değişmedi.
 

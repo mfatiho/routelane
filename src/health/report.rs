@@ -64,6 +64,9 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub subject: DiagnosticSubject,
     pub suggested_action: Option<SuggestedAction>,
+    /// Domain names a DNS observation is about; empty for everything else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
 }
 
 impl Diagnostic {
@@ -82,7 +85,13 @@ impl Diagnostic {
             severity,
             subject,
             suggested_action,
+            domains: vec![],
         }
+    }
+
+    pub(crate) fn about_domains(mut self, domains: Vec<String>) -> Self {
+        self.domains = domains;
+        self
     }
 }
 

@@ -139,9 +139,14 @@ additional iptables backend, and does not remove other programs' rules.
 
 Domain rules use the system resolver's IP snapshot from the approved preview.
 While armed, the user daemon rechecks enabled domains 60 seconds after each
-check completes. The system resolver supplies no TTL. Changed answers trigger
-an Overview warning: **Reapply** to authorize a new snapshot. A failed lookup
+check completes. The system resolver supplies no TTL. An address that the
+active rules do not cover triggers an Overview warning naming the domain:
+**Reapply** to authorize a new snapshot. Answers that only lose addresses are
+ignored, and the warning does not change Connection Health. A failed lookup
 keeps the existing rules and is retried. Checks never change kernel policy.
+The preview for a reapply also adds the public addresses the daemon has seen for
+the same domains since the last apply (up to 32 per domain, kept in memory), so
+a domain whose DNS servers disagree does not warn again after every reapply.
 A browser using a different resolver may still miss the applied addresses.
 Application affinity avoids depending on
 domain IP snapshots for new connections from supported host processes.

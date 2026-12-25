@@ -5,7 +5,10 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 
 use super::{InterfaceIdentity, IpFamily, PrimaryDecision};
-use crate::domain::{LaneFailurePolicy, LaneId, ProfileId, RuleId, UnmatchedTraffic};
+use crate::domain::{
+    LaneFailurePolicy, LaneId, Profile, ProfileId, Rule, RuleAction, RuleId, RuleTarget,
+    UnmatchedTraffic,
+};
 
 pub const TABLE_BASE: u32 = 20_000;
 pub const TABLE_MAX: u32 = 20_099;
@@ -29,6 +32,60 @@ pub struct KernelPlan {
 }
 
 impl KernelPlan {
+    /// Current addresses of enabled domain rules that this plan does not send
+    /// where the rule asks. Addresses that only disappeared are not a gap.
+    pub(crate) fn unrouted_domain_addresses(
+        &self,
+        profile: &Profile,
+        answers: &ResolutionSnapshot,
+    ) -> BTreeMap<String, Vec<IpNet>> {
+        let mut unrouted = BTreeMap::<String, Vec<IpNet>>::new();
+        for rule in profile.rules.iter().filter(|rule| rule.enabled) {
+            let RuleTarget::Domain(domain) = &rule.target else {
+                continue;
+            };
+            let missing = answers
+                .addresses(&rule.id)
+                .unwrap_or_default()
+                .iter()
+                .filter(|address| !self.routes_domain_address(profile, rule, address))
+                .copied()
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                let known = unrouted.entry(domain.clone()).or_default();
+                known.extend(missing);
+                known.sort_unstable();
+                known.dedup();
+            }
+        }
+        unrouted
+    }
+
+    fn routes_domain_address(&self, profile: &Profile, rule: &Rule, address: &IpNet) -> bool {
+        let family = if address.addr().is_ipv4() {
+            IpFamily::V4
+        } else {
+            IpFamily::V6
+        };
+        let own = self
+            .rules
+            .iter()
+            .find(|compiled| compiled.id == rule.id && compiled.family == family)
+            .map(|compiled| &compiled.action);
+        // The compiler keeps one copy of an address shared by several rules,
+        // so another rule with the same verdict covers it too.
+        let covered = self.rules.iter().any(|compiled| {
+            matches!(&compiled.target, CompiledTarget::Network(network) if network.contains(address))
+                && own.is_none_or(|action| *action == compiled.action)
+        });
+        // A rule its unavailable connection switched off has nothing to update.
+        let switched_off = own.is_none()
+            && matches!(&rule.action, RuleAction::Route(id) if profile.lanes.iter().any(|lane| {
+                lane.id == *id && lane.failure_policy == LaneFailurePolicy::Inactive
+            }));
+        covered || switched_off
+    }
+
     pub fn content_hash(&self) -> PlanHash {
         #[derive(Serialize)]
         struct PolicyContent<'a> {
@@ -159,5 +216,89 @@ impl ResolutionSnapshot {
 
     pub(crate) fn addresses(&self, rule_id: &RuleId) -> Option<&[IpNet]> {
         self.rules.get(rule_id).map(Vec::as_slice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{compile_profile, TopologySnapshot};
+    use crate::domain::{InterfaceSelector, Lane, RuleSource};
+
+    fn lane(id: &str, interface: &str, failure_policy: LaneFailurePolicy) -> Lane {
+        Lane {
+            id: id.into(),
+            name: id.to_owned(),
+            interface: InterfaceSelector::from(interface),
+            fallback_lane: None,
+            failure_policy,
+        }
+    }
+
+    fn domain_rule(id: &str, lane: &str) -> Rule {
+        Rule {
+            id: id.into(),
+            enabled: true,
+            priority: 10,
+            source: RuleSource::Any,
+            target: RuleTarget::Domain(format!("{id}.example")),
+            action: RuleAction::Route(lane.into()),
+        }
+    }
+
+    fn answers(entries: &[(&str, &[&str])]) -> ResolutionSnapshot {
+        let mut snapshot = ResolutionSnapshot::empty();
+        for (rule, addresses) in entries {
+            let addresses = addresses.iter().map(|a| a.parse().unwrap()).collect();
+            snapshot.insert((*rule).into(), addresses);
+        }
+        snapshot
+    }
+
+    #[test]
+    fn unrouted_domain_addresses_respect_the_connection_each_rule_asks_for() {
+        let profile = Profile {
+            routing: Default::default(),
+            id: "default".into(),
+            name: "Default".to_owned(),
+            enabled: true,
+            lanes: vec![
+                lane("a", "eth0", LaneFailurePolicy::Direct),
+                lane("b", "eth1", LaneFailurePolicy::Direct),
+                lane("off", "eth2", LaneFailurePolicy::Inactive),
+            ],
+            rules: vec![
+                domain_rule("one", "a"),
+                domain_rule("two", "b"),
+                domain_rule("three", "off"),
+            ],
+        };
+        let mut topology = TopologySnapshot::empty();
+        topology.insert("eth0", Some("10.0.0.1".parse().unwrap()), None);
+        topology.insert("eth1", Some("10.0.1.1".parse().unwrap()), None);
+        let applied = answers(&[
+            ("one", &["192.0.2.1/32"]),
+            ("two", &["192.0.2.2/32"]),
+            ("three", &["192.0.2.3/32"]),
+        ]);
+        let plan = compile_profile(&profile, &topology, &applied, 1).unwrap();
+        assert!(plan
+            .unrouted_domain_addresses(&profile, &applied)
+            .is_empty());
+
+        // "two" moved to an address that "one" sends through another
+        // connection; "three" is off while its connection is missing.
+        let moved = answers(&[
+            ("one", &["192.0.2.1/32"]),
+            ("two", &["192.0.2.1/32", "192.0.2.2/32"]),
+            ("three", &["192.0.2.9/32"]),
+        ]);
+        assert_eq!(
+            plan.unrouted_domain_addresses(&profile, &moved),
+            BTreeMap::from([(
+                "two.example".to_owned(),
+                vec!["192.0.2.1/32".parse().unwrap()]
+            )])
+        );
     }
 }
