@@ -19,6 +19,7 @@ use super::nft_document::{
 };
 use crate::domain::{LaneId, RuleId};
 
+use super::address_extension::{AddressExtension, AddressExtensionResponse};
 use super::interface_settings::{InterfaceSettingReceipt, MarkAwareRpf, MarkAwareRpfBackend};
 use super::legacy_journal::{legacy_nft_fingerprint, LegacyJournalV1};
 use super::legacy_journal_v2::{LegacyJournalV2, LegacyPlanV2};
@@ -40,8 +41,9 @@ use super::{
 use super::{PrimarySelector, TopologySnapshot};
 
 pub const MAX_PLAN_JSON_BYTES: usize = 1024 * 1024;
-/// Bounded runtime record: one activation plus grant identities.
-const MAX_RUNTIME_RECORD_BYTES: u64 = super::MAX_ACTIVATION_JSON_BYTES as u64 + 64 * 1024;
+/// Bounded runtime record: one activation, added addresses, grant identities.
+const MAX_RUNTIME_RECORD_BYTES: u64 =
+    (super::MAX_ACTIVATION_JSON_BYTES + super::MAX_EXTENSION_JSON_BYTES) as u64 + 64 * 1024;
 /// Active, pending and restorable plans; committed, pending and restorable
 /// runtime records; at most one setting receipt per lane (committed and
 /// pending); fingerprints and the envelope.
@@ -810,6 +812,9 @@ pub struct CommandPrivilegedBackend<E, S = InMemoryAppliedStateStore> {
     /// journal: each failed replay writes, and those writes come back as
     /// kernel notifications. Authorized calls are never held back.
     recovery_held_back: Option<(Duration, Duration)>,
+    /// Process-local: when the next address extension may commit, and the wait
+    /// that a failure doubles.
+    extension_held_back: Option<(Duration, Duration)>,
 }
 
 /// The armed runtime: the journaled record plus process-local selector state
@@ -836,6 +841,10 @@ struct HeldBackCandidate {
 
 const FIRST_RETRY_WAIT: Duration = Duration::from_secs(2);
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
+/// Distance between address extensions; a failed one waits twice as long, and
+/// longer after each further failure.
+const EXTENSION_WAIT: Duration = Duration::from_secs(30);
+const MAX_EXTENSION_WAIT: Duration = Duration::from_secs(15 * 60);
 
 /// Used until a backend is given the kernel's boot/netns facts; a runtime
 /// cannot be armed without them.
@@ -915,6 +924,7 @@ impl<E, S> CommandPrivilegedBackend<E, S> {
             runtime_restore: None,
             runtime_loaded: false,
             recovery_held_back: None,
+            extension_held_back: None,
         }
     }
 
@@ -1130,6 +1140,16 @@ where
         now: Duration,
     ) -> Result<RuntimeStatus, PrivilegedError> {
         self.refresh_runtime_inner(topology, now)
+    }
+
+    fn extend_addresses(
+        &mut self,
+        extension: &AddressExtension,
+        uid: u32,
+        topology: &TopologySnapshot,
+        now: Duration,
+    ) -> Result<AddressExtensionResponse, PrivilegedError> {
+        self.extend_addresses_inner(extension, uid, topology, now)
     }
 
     fn restore_runtime(&mut self, token: &str, uid: u32) -> Result<RuntimeStatus, PrivilegedError> {
@@ -1682,6 +1702,17 @@ where
         let previous_nft_fingerprint = self.current_nft_fingerprint.clone();
         let previous_extras = self.committed_extras();
         let previous_settings = previous_extras.settings.clone();
+        // Sites rotate addresses often; the guard would reject managed traffic
+        // for a moment each time. Only an extension of the same grant that
+        // leaves every route alone may skip it.
+        let swap_rules = lost_unicast.is_empty()
+            && previous
+                .as_ref()
+                .is_some_and(|state| state.plan().differs_only_in_rules(plan))
+            && matches!(
+                (&previous_extras.runtime, &runtime),
+                (Some(old), Some(new)) if old.grant == new.grant && old.extended != new.extended
+            );
         preflight_plan(&mut self.executor, previous.as_ref(), plan)?;
         let pending_expectations = build_pending_expectations_from(
             previous.as_ref().map(AppliedKernelState::plan),
@@ -1746,7 +1777,8 @@ where
 
         let settings = &mut *self.settings;
         let mut runner = CommandKernelRunner::new(&mut self.executor, previous.clone())
-            .with_lost_unicast(lost_unicast);
+            .with_lost_unicast(lost_unicast)
+            .with_rule_swap(swap_rules);
         let mut undo = |runner: &mut CommandKernelRunner<'_, E>,
                         store: &mut S,
                         rollback_succeeded: bool|
@@ -2136,8 +2168,9 @@ where
             }
             (Err(error), _) | (_, Err(error)) => return Some(error.to_string()),
         }
-        (policy_hash(&record.profile, &record.resolutions) != grant.policy_hash)
-            .then(|| "runtime grant does not match its journaled policy".to_owned())
+        (policy_hash(&record.profile, &record.resolutions) != grant.policy_hash
+            || !super::address_extension::is_authorized(&record.profile, &record.extended))
+        .then(|| "runtime grant does not match its journaled policy".to_owned())
     }
 
     fn runtime_status_snapshot(&self) -> RuntimeStatus {
@@ -2306,6 +2339,7 @@ where
             grant,
             profile: profile.clone(),
             resolutions: activation.resolutions.clone(),
+            extended: super::ResolutionSnapshot::empty(),
             decision,
             next_lane_slot,
         };
@@ -2434,7 +2468,7 @@ where
             &runtime.record.profile,
             &filtered,
             &topology.kernel_networks(),
-            &runtime.record.resolutions,
+            &runtime.record.routed_addresses(),
             &decision,
             current.generation + 1,
             Some((current.plan(), runtime.record.next_lane_slot)),
@@ -2505,6 +2539,104 @@ where
         runtime.last_error = None;
         runtime.held_back = None;
         Ok(())
+    }
+
+    /// Only a healthy, proven runtime grows; anything else is left to the
+    /// refresh, which can recover it. A failure leaves the policy as it was.
+    fn extend_addresses_inner(
+        &mut self,
+        extension: &AddressExtension,
+        uid: u32,
+        topology: &TopologySnapshot,
+        now: Duration,
+    ) -> Result<AddressExtensionResponse, PrivilegedError> {
+        if extension.protocol_version != RUNTIME_PROTOCOL_VERSION {
+            return Err(PrivilegedError::new(format!(
+                "runtime protocol {} is not supported; expected {RUNTIME_PROTOCOL_VERSION}",
+                extension.protocol_version
+            )));
+        }
+        if !topology.is_observed() {
+            return Err(PrivilegedError::new(
+                "automatic addresses require observed kernel topology",
+            ));
+        }
+        self.ensure_inspection_ready()?;
+        self.load_runtime()?;
+        let generation = self.current.as_ref().map_or(0, |state| state.generation);
+        let ready = !self.journal_interrupted()? && !self.adopted_unproven;
+        let Some(mut runtime) = self
+            .runtime
+            .clone()
+            .filter(|runtime| ready && runtime.phase == RuntimePhase::Armed)
+        else {
+            return Err(PrivilegedError::new(
+                "automatic addresses need an armed, verified runtime",
+            ));
+        };
+        if runtime.record.grant.owner_uid != uid {
+            return Err(PrivilegedError::new(
+                "the armed policy belongs to another user",
+            ));
+        }
+        if extension.expected_generation != generation {
+            return Err(PrivilegedError::new(format!(
+                "automatic addresses expected generation {} but {generation} is applied",
+                extension.expected_generation
+            )));
+        }
+        let admitted = super::address_extension::admit(
+            &runtime.record.profile,
+            &runtime.record.routed_addresses(),
+            &runtime.record.extended,
+            &extension.addresses,
+            &topology.connected_networks(),
+            &topology.assigned_addresses(),
+        )?;
+        let unchanged = |backend: &Self| AddressExtensionResponse {
+            status: backend.runtime_status_snapshot(),
+            added: super::ResolutionSnapshot::empty(),
+        };
+        if admitted.is_empty() {
+            return Ok(unchanged(self));
+        }
+        if self.extension_held_back.is_some_and(|(at, _)| now < at) {
+            return Err(PrivilegedError::new(
+                "the last automatic address change is too recent; try again later",
+            ));
+        }
+        runtime.record.extended = runtime.record.extended.merged(&admitted);
+        if let Err(error) = self.refresh_armed(&mut runtime, topology, now, false) {
+            let wait = self
+                .extension_held_back
+                .map_or(EXTENSION_WAIT, |(_, wait)| wait)
+                .saturating_mul(2)
+                .min(MAX_EXTENSION_WAIT);
+            self.extension_held_back = Some((now + wait, wait));
+            if self.journal_interrupted().unwrap_or(true) {
+                // The rollback did not complete either: recover as after a
+                // failed failover, on the policy that is still journaled.
+                let retry = self.hold_back_recovery(now).as_millis() as u64;
+                if let Some(armed) = self.runtime.as_mut() {
+                    armed.phase = RuntimePhase::Degraded;
+                    armed.last_error = Some(error.to_string());
+                    armed.selector = None;
+                    armed.failback_in_ms = Some(retry);
+                }
+            }
+            return Err(error);
+        }
+        // A rule that is off while its connection is away compiles to nothing:
+        // no commit means that nothing was journaled either.
+        if self.current.as_ref().map_or(0, |state| state.generation) == generation {
+            return Ok(unchanged(self));
+        }
+        self.extension_held_back = Some((now + EXTENSION_WAIT, EXTENSION_WAIT));
+        self.runtime = Some(runtime);
+        Ok(AddressExtensionResponse {
+            status: self.runtime_status_snapshot(),
+            added: admitted,
+        })
     }
 
     fn restore_runtime_inner(
@@ -3158,6 +3290,8 @@ struct CommandKernelRunner<'a, E> {
     next: Option<KernelPlan>,
     table_present: bool,
     guard_installed: bool,
+    /// The next plan only adds addresses to the previous one's rules.
+    swap_rules: bool,
 }
 
 impl<'a, E> CommandKernelRunner<'a, E> {
@@ -3170,7 +3304,13 @@ impl<'a, E> CommandKernelRunner<'a, E> {
             next: None,
             table_present: false,
             guard_installed: false,
+            swap_rules: false,
         }
+    }
+
+    fn with_rule_swap(mut self, swap_rules: bool) -> Self {
+        self.swap_rules = swap_rules;
+        self
     }
 
     fn with_lost_unicast(mut self, lost_unicast: &BTreeSet<(u8, u32)>) -> Self {
@@ -3208,6 +3348,21 @@ where
         self.table_present = true;
         self.guard_installed = true;
         Ok(())
+    }
+
+    /// An nft batch is atomic: every packet sees the old or the new ruleset.
+    /// A crash therefore leaves one of the two states recovery knows best.
+    fn swap_rules(&mut self, next: &KernelPlan) -> Result<bool, RunnerError> {
+        if !self.swap_rules || !self.table_present {
+            return Ok(false);
+        }
+        self.next = Some(next.clone());
+        run_nft_batch(
+            self.executor,
+            render_owned_ruleset(next, TableMode::Replace, false)?,
+            "replace the RouteLane ruleset with added addresses",
+        )?;
+        Ok(true)
     }
 
     fn prepare_routes(&mut self, next: &KernelPlan) -> Result<(), RunnerError> {
@@ -5511,6 +5666,19 @@ pub trait PrivilegedBackend: Send {
         Err(PrivilegedError::new("runtime authority is not supported"))
     }
 
+    /// Adds newly resolved addresses to the armed policy's own domain rules.
+    /// `uid` must own the grant and the profile must have opted in; this is
+    /// the only client call that changes the kernel without an authorization.
+    fn extend_addresses(
+        &mut self,
+        _extension: &AddressExtension,
+        _uid: u32,
+        _topology: &TopologySnapshot,
+        _now: Duration,
+    ) -> Result<AddressExtensionResponse, PrivilegedError> {
+        Err(PrivilegedError::new("runtime authority is not supported"))
+    }
+
     /// Restores the helper-owned prior record named by a single-use token.
     fn restore_runtime(
         &mut self,
@@ -5691,6 +5859,30 @@ where
     ) -> Result<RuntimeStatus, ServiceError> {
         self.run_backend(move |backend| backend.refresh_runtime(&topology, now))
             .await
+    }
+
+    /// Adds resolved addresses to the policy the caller already armed. The one
+    /// bus mutation without a Polkit question: the backend checks that `uid`
+    /// owns the grant and that the authorized profile opted in.
+    pub async fn extend_addresses(
+        &self,
+        extension_json: &str,
+        uid: u32,
+        observe: impl FnOnce() -> Result<(TopologySnapshot, Duration), String> + Send + 'static,
+    ) -> Result<AddressExtensionResponse, ServiceError> {
+        if extension_json.len() > super::MAX_EXTENSION_JSON_BYTES {
+            return Err(ServiceError::PlanTooLarge {
+                actual: extension_json.len(),
+                maximum: super::MAX_EXTENSION_JSON_BYTES,
+            });
+        }
+        let extension: AddressExtension = serde_json::from_str(extension_json)
+            .map_err(|error| ServiceError::InvalidPlanJson(error.to_string()))?;
+        self.run_backend(move |backend| {
+            let (topology, now) = observe().map_err(PrivilegedError::new)?;
+            backend.extend_addresses(&extension, uid, &topology, now)
+        })
+        .await
     }
 
     pub async fn restore_runtime(
@@ -10174,6 +10366,7 @@ mod tests {
                 primary: PrimarySelection::Lane("ethernet".into()),
                 backups: vec!["vinn".into()],
                 automatic_failover: true,
+                automatic_addresses: false,
             },
             lanes: [("ethernet", "eth0"), ("vinn", "usb0")]
                 .into_iter()
@@ -10903,6 +11096,261 @@ mod tests {
         assert_eq!(restarted.phase, super::RuntimePhase::Armed);
         assert_eq!(restarted.grant, armed.status.grant);
         assert_eq!(effective(&restarted), lane_exit("vinn"));
+    }
+
+    /// The office policy plus one site that uses the backup connection.
+    fn site_activation(automatic: bool) -> super::RuntimeActivation {
+        let mut activation = activation(0);
+        activation.profile.routing.automatic_addresses = automatic;
+        activation.profile.rules = vec![crate::domain::Rule {
+            id: "site".into(),
+            enabled: true,
+            priority: 1,
+            source: crate::domain::RuleSource::Any,
+            target: crate::domain::RuleTarget::Domain("site.example".into()),
+            action: crate::domain::RuleAction::Route("vinn".into()),
+        }];
+        activation.resolutions = site_addresses(&["203.0.113.1/32"]);
+        activation
+    }
+
+    fn site_addresses(addresses: &[&str]) -> crate::backend::ResolutionSnapshot {
+        crate::backend::ResolutionSnapshot::from_rule(
+            "site".into(),
+            addresses.iter().map(|a| a.parse().unwrap()).collect(),
+        )
+    }
+
+    fn site_extension(generation: u64, addresses: &[&str]) -> super::AddressExtension {
+        super::AddressExtension {
+            protocol_version: super::RUNTIME_PROTOCOL_VERSION,
+            expected_generation: generation,
+            addresses: site_addresses(addresses),
+        }
+    }
+
+    fn armed_site(
+        fixture: &RuntimeFixture,
+        automatic: bool,
+    ) -> CommandPrivilegedBackend<FakeCommandExecutor, FakeAppliedStateStore> {
+        let mut backend = fixture.backend();
+        backend
+            .activate_runtime(
+                &site_activation(automatic),
+                1000,
+                &fixture.observe(&up()),
+                Duration::ZERO,
+            )
+            .unwrap();
+        backend
+    }
+
+    fn site_targets(
+        backend: &mut CommandPrivilegedBackend<FakeCommandExecutor, FakeAppliedStateStore>,
+    ) -> Vec<String> {
+        let plan = backend.inspect().unwrap().applied_plan.unwrap();
+        plan.rules
+            .iter()
+            .map(|rule| match &rule.target {
+                CompiledTarget::Network(network) => network.to_string(),
+                other => panic!("unexpected target {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_extension_adds_addresses_in_one_step_under_the_same_grant() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_site(&fixture, true);
+        let grant = backend.runtime_status().unwrap().grant;
+        let earlier = fixture.kernel.lock().unwrap().commands.len();
+        let before = fixture.mutations();
+
+        let response = backend
+            .extend_addresses(
+                &site_extension(1, &["203.0.113.2/32", "10.0.0.9/32"]),
+                1000,
+                &fixture.observe(&up()),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(response.added, site_addresses(&["203.0.113.2/32"]));
+        assert_eq!(response.status.generation, 2);
+        assert_eq!(response.status.phase, super::RuntimePhase::Armed);
+        assert_eq!(response.status.grant, grant);
+        assert_eq!(
+            site_targets(&mut backend),
+            ["203.0.113.1/32", "203.0.113.2/32"]
+        );
+        // Existing traffic must not notice: one atomic replacement, no guard
+        // that rejects traffic meanwhile and no route change.
+        assert_eq!(fixture.mutations(), before + 1);
+        let kernel = fixture.kernel.lock().unwrap();
+        assert!(kernel.commands[earlier..].iter().all(|command| {
+            command
+                .stdin
+                .as_deref()
+                .is_none_or(|batch| !String::from_utf8_lossy(batch).contains("\"guard\""))
+        }));
+        // The journal still names what the user approved separately.
+        let journal = fixture.store.state.lock().unwrap().clone().unwrap();
+        let record = journal.runtime.unwrap();
+        assert_eq!(record.resolutions, site_addresses(&["203.0.113.1/32"]));
+        assert_eq!(record.extended, response.added);
+    }
+
+    #[test]
+    fn an_extension_survives_failover_and_a_helper_restart() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_site(&fixture, true);
+        backend
+            .extend_addresses(
+                &site_extension(1, &["203.0.113.2/32"]),
+                1000,
+                &fixture.observe(&up()),
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        fixture.drop_unicast(20_000);
+        let mut restarted = fixture.backend();
+        let status = restarted
+            .refresh_runtime(&fixture.observe(&ethernet_down()), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(status.phase, super::RuntimePhase::Armed);
+        assert_eq!(effective(&status), lane_exit("vinn"));
+        assert_eq!(status.generation, 3);
+        assert_eq!(
+            site_targets(&mut restarted),
+            ["203.0.113.1/32", "203.0.113.2/32"]
+        );
+    }
+
+    #[test]
+    fn an_unauthorized_extension_changes_nothing() {
+        for (automatic, uid, generation) in [(false, 1000, 1), (true, 1001, 1), (true, 1000, 7)] {
+            let fixture = RuntimeFixture::new();
+            let mut backend = armed_site(&fixture, automatic);
+            let before = fixture.mutations();
+            assert!(backend
+                .extend_addresses(
+                    &site_extension(generation, &["203.0.113.2/32"]),
+                    uid,
+                    &fixture.observe(&up()),
+                    Duration::from_secs(1),
+                )
+                .is_err());
+            assert_eq!(fixture.mutations(), before);
+            assert_eq!(site_targets(&mut backend), ["203.0.113.1/32"]);
+        }
+        // Nothing armed, and a runtime that is not healthy.
+        let fixture = RuntimeFixture::new();
+        let extension = site_extension(0, &["203.0.113.2/32"]);
+        let topology = fixture.observe(&up());
+        assert!(fixture
+            .backend()
+            .extend_addresses(&extension, 1000, &topology, Duration::ZERO)
+            .is_err());
+        let mut backend = armed_site(&fixture, true);
+        backend.degrade_runtime("monitor closed".into()).unwrap();
+        let before = fixture.mutations();
+        let extension = site_extension(1, &["203.0.113.2/32"]);
+        assert!(backend
+            .extend_addresses(&extension, 1000, &topology, Duration::from_secs(1))
+            .is_err());
+        assert_eq!(fixture.mutations(), before);
+    }
+
+    #[test]
+    fn extensions_keep_a_minimum_distance() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_site(&fixture, true);
+        let topology = fixture.observe(&up());
+        let mut extend = |generation, address: &str, seconds| {
+            backend.extend_addresses(
+                &site_extension(generation, &[address]),
+                1000,
+                &topology,
+                Duration::from_secs(seconds),
+            )
+        };
+        // A request that adds nothing neither commits nor starts the wait.
+        let unchanged = extend(1, "203.0.113.1/32", 1).unwrap();
+        assert!(unchanged.added.is_empty());
+        assert_eq!(unchanged.status.generation, 1);
+        assert_eq!(extend(1, "203.0.113.2/32", 2).unwrap().status.generation, 2);
+        assert!(extend(2, "203.0.113.3/32", 10).is_err());
+        assert_eq!(
+            extend(2, "203.0.113.3/32", 40).unwrap().status.generation,
+            3
+        );
+    }
+
+    #[test]
+    fn a_failed_extension_restores_the_policy_and_waits_longer() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_site(&fixture, true);
+        let topology = fixture.observe(&up());
+        let extension = site_extension(1, &["203.0.113.2/32"]);
+        fixture.kernel.lock().unwrap().fail_activation_containing = Some("state_g2_".into());
+        assert!(backend
+            .extend_addresses(&extension, 1000, &topology, Duration::from_secs(1))
+            .is_err());
+        let status = backend.runtime_status().unwrap();
+        assert_eq!(status.phase, super::RuntimePhase::Armed);
+        assert_eq!(status.generation, 1);
+        assert_eq!(site_targets(&mut backend), ["203.0.113.1/32"]);
+
+        fixture.kernel.lock().unwrap().fail_activation_containing = None;
+        let before = fixture.mutations();
+        assert!(backend
+            .extend_addresses(&extension, 1000, &topology, Duration::from_secs(35))
+            .is_err());
+        assert_eq!(fixture.mutations(), before);
+        let retried = backend
+            .extend_addresses(&extension, 1000, &topology, Duration::from_secs(70))
+            .unwrap();
+        assert_eq!(retried.status.generation, 2);
+    }
+
+    #[test]
+    fn an_uncommitted_extension_is_rolled_back() {
+        let fixture = RuntimeFixture::new();
+        let mut backend = armed_site(&fixture, true);
+        *fixture.store.fail_commit_generation.lock().unwrap() = Some(2);
+        assert!(backend
+            .extend_addresses(
+                &site_extension(1, &["203.0.113.2/32"]),
+                1000,
+                &fixture.observe(&up()),
+                Duration::from_secs(1),
+            )
+            .is_err());
+        let mut restarted = fixture.backend();
+        let status = restarted
+            .refresh_runtime(&fixture.observe(&up()), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(status.phase, super::RuntimePhase::Armed);
+        assert_eq!(site_targets(&mut restarted), ["203.0.113.1/32"]);
+    }
+
+    #[test]
+    fn a_journaled_extension_without_the_opt_in_is_frozen() {
+        let fixture = RuntimeFixture::new();
+        drop(armed_site(&fixture, false));
+        if let Some(record) = fixture
+            .store
+            .state
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|state| state.runtime.as_mut())
+        {
+            record.extended = site_addresses(&["203.0.113.2/32"]);
+        }
+        assert_eq!(
+            fixture.backend().runtime_status().unwrap().phase,
+            super::RuntimePhase::NeedsReauthorization
+        );
     }
 
     #[test]

@@ -111,6 +111,19 @@ fn runtime_refresh_fails_over_and_back_without_breaking_backup_sessions() {
 }
 
 #[test]
+fn automatic_addresses_join_a_site_without_interrupting_traffic() {
+    run_scenario("automatic_addresses", |names| {
+        for lane in [0, 2] {
+            add_sink_target(names, lane, SHARED_TARGET);
+        }
+        vec![
+            EchoServer::spawn(&names.sinks[0], &["198.51.100.77:7000"]),
+            EchoServer::spawn(&names.sinks[2], &["198.51.100.77:7000"]),
+        ]
+    });
+}
+
+#[test]
 fn gui_closed_link_loss_fails_over_without_authorization_prompt() {
     run_scenario("loss_through_refresh", |names| {
         for lane in [0, 2] {
@@ -223,6 +236,7 @@ fn client_worker() {
         "ipv6_lane" => ipv6_lane(&names, &mut routing),
         "rpf" => reverse_path_filtering(&names, &mut routing),
         "runtime_refresh" => runtime_refresh(&names, &mut routing),
+        "automatic_addresses" => automatic_addresses(&names, &mut routing),
         "loss_through_refresh" => loss_through_refresh(&names, &mut routing),
         "local_controls" => local_controls(&names, &mut routing),
         "loss_signals" => loss_signals(&names, &mut routing),
@@ -478,6 +492,129 @@ fn runtime_refresh(names: &RunNames, routing: &mut Routing) {
     routing.cleanup();
 }
 
+/// A site's new address joins its rule while UDP and TCP flows to that very
+/// address keep running over the primary: none of their packets may be
+/// rejected, and only a new flow takes the rule's connection.
+fn automatic_addresses(names: &RunNames, routing: &mut Routing) {
+    use routelane::backend::{AddressExtension, ResolutionSnapshot, RUNTIME_PROTOCOL_VERSION};
+    let Routing::Helper { helper, .. } = routing else {
+        panic!("automatic addresses need the real helper");
+    };
+    for (lane, gateway, metric) in [(0, "10.10.1.1", "100"), (2, "10.10.3.1", "200")] {
+        let device = &names.client_interfaces[lane];
+        run_ip([
+            "route", "replace", "default", "via", gateway, "dev", device, "metric", metric,
+        ]);
+    }
+    let mut activation = runtime_activation(names);
+    activation.profile.routing.automatic_addresses = true;
+    activation.profile.rules = vec![routelane::domain::Rule {
+        id: "site".into(),
+        enabled: true,
+        priority: 1,
+        source: routelane::domain::RuleSource::Any,
+        target: routelane::domain::RuleTarget::Domain("site.example".into()),
+        action: routelane::domain::RuleAction::Route(LANE_IDS[2].into()),
+    }];
+    activation.resolutions =
+        ResolutionSnapshot::from_rule("site".into(), vec!["203.0.113.250/32".parse().unwrap()]);
+    let armed = helper.ok(json!({
+        "method": "activate_runtime",
+        "activation_json": serde_json::to_string(&activation).unwrap(),
+        "uid": 0,
+        "now_ms": 0,
+    }));
+    assert_eq!(armed["status"]["generation"], 1);
+
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let progress = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let traffic = {
+        let running = std::sync::Arc::clone(&running);
+        let progress = std::sync::Arc::clone(&progress);
+        std::thread::spawn(move || {
+            let mut stream = tcp_connect(SHARED_TARGET).expect("session over the primary");
+            let datagrams = UdpSocket::bind("0.0.0.0:0").unwrap();
+            datagrams
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            datagrams
+                .connect(format!("{SHARED_TARGET}:{ECHO_PORT}"))
+                .unwrap();
+            let mut buffer = [0; 128];
+            let (mut exchanges, mut failures) = (0, 0);
+            while running.load(std::sync::atomic::Ordering::SeqCst) {
+                let payload = format!("tick-{exchanges}");
+                assert_echo(&tcp_exchange(&mut stream, &payload), 0, &payload);
+                // A guard would show up here as a refused send or receive.
+                match datagrams
+                    .send(payload.as_bytes())
+                    .and_then(|_| datagrams.recv(&mut buffer))
+                {
+                    Ok(length) => {
+                        assert_echo(std::str::from_utf8(&buffer[..length]).unwrap(), 0, &payload)
+                    }
+                    Err(_) => failures += 1,
+                }
+                exchanges += 1;
+                progress.store(exchanges, std::sync::atomic::Ordering::SeqCst);
+            }
+            (exchanges, failures)
+        })
+    };
+    let wait_for_exchanges = |more: usize| {
+        let goal = progress.load(std::sync::atomic::Ordering::SeqCst) + more;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while progress.load(std::sync::atomic::Ordering::SeqCst) < goal
+            && !traffic.is_finished()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait_for_exchanges(20);
+    let before = progress.load(std::sync::atomic::Ordering::SeqCst);
+    let extension = AddressExtension {
+        protocol_version: RUNTIME_PROTOCOL_VERSION,
+        expected_generation: 1,
+        addresses: ResolutionSnapshot::from_rule(
+            "site".into(),
+            vec![
+                format!("{SHARED_TARGET}/32").parse().unwrap(),
+                "10.10.1.1/32".parse().unwrap(),
+            ],
+        ),
+    };
+    let extended = helper.ok(json!({
+        "method": "extend_addresses",
+        "extension_json": serde_json::to_string(&extension).unwrap(),
+        "uid": 0,
+        "now_ms": 1_000,
+    }));
+    let after = progress.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(extended["status"]["phase"], "Armed", "{extended}");
+    assert_eq!(extended["status"]["generation"], 2);
+    assert_eq!(extended["status"]["grant"], armed["status"]["grant"]);
+    assert_eq!(
+        extended["added"]["rules"]["site"],
+        json!([format!("{SHARED_TARGET}/32")]),
+        "the gateway's local address is skipped"
+    );
+    wait_for_exchanges(20);
+    running.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (exchanges, failures) = traffic.join().expect("the running flows kept their path");
+    eprintln!(
+        "evidence: {exchanges} exchanges, {} during the extension, {failures} UDP failures",
+        after - before
+    );
+    assert!(after > before, "traffic ran while the ruleset was replaced");
+    assert_eq!(failures, 0, "replacing the ruleset rejected no packet");
+
+    let mut fresh = tcp_connect(SHARED_TARGET).expect("new flow to the added address");
+    assert_echo(&tcp_exchange(&mut fresh, "fresh"), 2, "fresh");
+    drop(fresh);
+    routing.cleanup();
+}
+
 /// After one activation only kernel-evidence refreshes run (no further
 /// activation or authorization): carrier, address and main-default-route loss
 /// each fail over independently and fail back after five seconds; all links
@@ -699,6 +836,7 @@ fn runtime_activation(names: &RunNames) -> routelane::backend::RuntimeActivation
                 primary: PrimarySelection::Lane(LANE_IDS[0].into()),
                 backups: vec![LANE_IDS[2].into()],
                 automatic_failover: true,
+                automatic_addresses: false,
             },
             lanes: (0..3)
                 .map(|index| Lane {

@@ -2,7 +2,20 @@
 
 Güncelleme: 25 Aralık 2026. Bu belge, devralan geliştiricinin geçmiş kararları bulması ve yarım kalan işi güvenli şekilde sürdürmesi içindir. Kalıcı devir kaydı `docs/handoff.md` dosyasıdır; `/tmp` kopyasına veya oturumlar arası asistan hafızasına bağımlı değildir. Ayrıntılı değişiklik geçmişinin kaynağı Git ve aşağıdaki depo belgeleridir.
 
-## En son kayıt — simge, grafikler ve tepsi menüsü (25 Aralık 2026)
+## En son kayıt — sitelerin yeni adresleri otomatik eklenir (25 Aralık 2026)
+
+Tasarım ve kabul edilen risk: `docs/superpowers/specs/2026-12-25-automatic-addresses-design.md`. Sınırı kullanıcı onayladı (A seçeneği).
+
+- **Ne yapar:** Kurallar sayfasındaki anahtar (`routing.automatic_addresses`, varsayılan kapalı) açılıp profil bir kez onaylanınca, Yönlendir/Doğrudan kuralı olan sitelerin yeni genel adresleri aynı kurala sorulmadan eklenir. Engelleme kuralları genişletilmez. Olaylar sayfasında görünür; eklenemeyen adres için uyarı sürer.
+- **Yetki sınırı:** Yeni `Helper2.ExtendAddresses` Polkit sormaz; bunun yerine çağıranın onayı veren kullanıcı olmasını, onaylı profilde ayarın açık olmasını, `Armed` durumunu ve beklenen nesli ister. Kural başına 64, toplam 512 adres; iki ekleme arası en az 30 saniye. Eklenenler günlükte `RuntimeRecord.extended` içinde ayrı durur; `policy_hash` ve yetki değişmez.
+- **Kesintisiz değişim:** Olağan geçişin geçici koruması yönetilen trafiği kısa süre reddeder. Yalnız adres eklenirken nft tablosu korumasız, tek atomik yığınla değişir (`KernelRunner::swap_rules`). Başka her geçiş eskisi gibidir.
+- **Birlikte düzeltilen hata:** Yedeğe geçiş gibi helper'ın kendi yaptığı nesil değişiklikleri arayüzde “yeniden uygulanmalı” gösteriyordu; aynı yetki altındaki nesil artık benimsenir (`UiSession::accept_status`).
+- **Sürümler:** Yapılandırma şeması 4, IPC 5, helper protokolü 3 ve günlük 3 aynı kaldı; kapalı ayar hiç yazılmaz, eski profillerin özeti değişmez.
+- **Yerel doğrulama:** 729 test geçti, 4 atlandı; izole GTK, özel D-Bus NetworkManager, biçim ve iki özellik kümesinde Clippy geçti. Bağımsız inceleme yapılmadı.
+- **NOT VERIFIED:** Gerçek çekirdekte atomik değişim ve canlı oturumların kesilmemesi, gerçek D-Bus çağrısı, kurulu daemon. Kök senaryosu hazır ama çalıştırılmadı: `automatic_addresses_join_a_site_without_interrupting_traffic`.
+- **Sonraki adım:** Kullanıcı ayrıca onaylarsa tek kullanımlık `routelane-test-*` VM'de bu senaryoyu ve mevcut kök testlerini çalıştırın; geçmeden bu commit'ten paket vermeyin. Ardından kota koruması.
+
+## Önceki kayıt — simge, grafikler ve tepsi menüsü (25 Aralık 2026)
 
 - **Simge:** RouteLane'in kendi simgesi `data/icons/hicolor` altında; deb ve rpm kurar. Tepside üç hâl var: açık, kapalı, sorun. Hata ayıklama derlemesi simgeleri depodan okur.
 - **Grafikler:** `src/ui/charts.rs`. Değer ekseni, yuvarlak üstlü ince çubuklar, günlük pay çizgisi ve gösterge, fareyle gün/saniye ayrıntısı; canlı hızda en yeni örnek hep sağda. Renkler açık ve koyu zeminde renk körlüğü denetiminden geçti; sistem vurgu rengi bilerek kullanılmaz (bazı dağıtımlarda turuncu). Bağlantı satırlarında tür simgesi ve son 7 günün çubukları.

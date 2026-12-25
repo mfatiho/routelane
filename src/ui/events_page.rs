@@ -142,6 +142,10 @@ pub fn event_text(
                 .map(String::as_str)
                 .unwrap_or(rule_id.as_str()),
         ),
+        EventKind::AddressesAdded { domains, count } => u
+            .event_addresses_added
+            .replace("{count}", &count.to_string())
+            .replace("{sites}", &domains.join(", ")),
         EventKind::ProfileApplied { profile } => {
             u.event_profile_applied.replace("{profile}", profile)
         }
@@ -603,6 +607,8 @@ mod tests {
             (EventKind::StoreRecovered { file: "events-v1.jsonl".into() },
              "Bozuk kayıt korundu, yeni depo açıldı: events-v1.jsonl", "Corrupt data preserved, new store opened: events-v1.jsonl", None),
             (EventKind::RuleApplied { rule_id: "removed-rule".into() }, "“removed-rule” kuralı uygulandı", "Rule “removed-rule” applied", None),
+            (EventKind::AddressesAdded { domains: vec!["a.example".into(), "b.example".into()], count: 3 },
+             "Yeni adresler otomatik eklendi (3): a.example, b.example", "New addresses added automatically (3): a.example, b.example", None),
             (EventKind::Failover { from: None, to: "removed-lane".into(), families: vec!["IPv4".into()] },
              "Sistem varsayılanı kesildi, removed-lane'ye geçildi — IPv4", "System default disconnected, switched to removed-lane — IPv4", None),
             (EventKind::Failback { to: "removed-lane".into(), backup_seconds: 59, backup_bytes: None },

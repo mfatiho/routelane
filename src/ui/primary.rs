@@ -64,6 +64,7 @@ pub fn validate_primary_draft(
         primary: draft.primary.clone(),
         backups: draft.backups.clone(),
         automatic_failover: draft.automatic_failover,
+        automatic_addresses: profile.routing.automatic_addresses,
     };
     validate_profile(&candidate)
         .map_err(|error| PrimaryEditError::Invalid(format!("{error:?}")))?;
@@ -182,6 +183,8 @@ pub enum ActivationReason {
     Migrated,
     /// All new traffic that no rule matches goes through the primary.
     UsePrimary,
+    /// New addresses of routed sites join their rules without asking.
+    AutomaticAddresses,
     Warning(RoutingWarning),
 }
 
@@ -196,6 +199,9 @@ pub fn activation_reasons(
     }
     if profile.routing.unmatched_traffic == UnmatchedTraffic::UsePrimary {
         reasons.push(ActivationReason::UsePrimary);
+    }
+    if profile.routing.automatic_addresses && profile.rules.iter().any(|rule| rule.routes_site()) {
+        reasons.push(ActivationReason::AutomaticAddresses);
     }
     reasons.extend(
         preview
@@ -487,5 +493,34 @@ mod tests {
             activation_reasons(&current, true, &preview(vec![])),
             vec![ActivationReason::Migrated, ActivationReason::UsePrimary]
         );
+    }
+
+    #[test]
+    fn automatic_addresses_are_disclosed_and_kept_by_other_edits() {
+        let mut current = profile();
+        current.routing.automatic_addresses = true;
+        let preview = RoutingPreview {
+            policy_hash: routelane::backend::policy_hash(
+                &current,
+                &routelane::backend::ResolutionSnapshot::empty(),
+            ),
+            warnings: vec![],
+        };
+        // Without a site that is sent to a connection the setting does nothing.
+        assert!(activation_reasons(&current, false, &preview).is_empty());
+        current.rules.push(routelane::domain::Rule {
+            id: "site".into(),
+            enabled: true,
+            priority: 1,
+            source: routelane::domain::RuleSource::Any,
+            target: routelane::domain::RuleTarget::Domain("site.example".into()),
+            action: routelane::domain::RuleAction::Direct,
+        });
+        assert_eq!(
+            activation_reasons(&current, false, &preview),
+            vec![ActivationReason::AutomaticAddresses]
+        );
+        let edited = validate_primary_draft(&current, &PrimaryDraft::of(&current)).unwrap();
+        assert!(edited.routing.automatic_addresses);
     }
 }

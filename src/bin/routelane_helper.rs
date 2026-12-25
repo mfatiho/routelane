@@ -6,9 +6,9 @@ use std::time::Instant;
 use routelane::backend::{
     application_cgroup_rule_ids, capture_system_topology, drive_runtime,
     forward_kernel_notifications, validate_privileged_plan, ApplicationCgroupManager, KernelPlan,
-    MonitorTiming, PrivilegedService, ProcessIdentity, RuntimePhase, RuntimeRefresher,
-    RuntimeStatus, ServiceError, SystemPolkitAuthorizer, SystemPrivilegedBackend, TopologySnapshot,
-    MAX_PLAN_JSON_BYTES, RUNTIME_PROTOCOL_VERSION,
+    MonitorEvent, MonitorTiming, PrivilegedService, ProcessIdentity, RuntimePhase,
+    RuntimeRefresher, RuntimeStatus, ServiceError, SystemPolkitAuthorizer, SystemPrivilegedBackend,
+    TopologySnapshot, MAX_PLAN_JSON_BYTES, RUNTIME_PROTOCOL_VERSION,
 };
 use routelane::domain::RuleId;
 use serde::Serialize;
@@ -39,12 +39,15 @@ struct DbusHelper {
 }
 
 /// Runtime authority interface. Activation and restore are authorized per
-/// call; automatic refresh has no method here at all.
+/// call; automatic refresh has no method here at all. `extend_addresses` asks
+/// nothing: the authorized profile has to allow it.
 struct DbusHelper2 {
     core: Arc<HelperCore>,
     authorizer: SystemPolkitAuthorizer,
     cgroups: ApplicationCgroupManager,
     started: Instant,
+    /// Wakes the runtime monitor when a failure needs its recovery.
+    monitor: tokio::sync::mpsc::Sender<MonitorEvent>,
 }
 
 #[zbus::interface(name = "io.github.routelane.Helper2")]
@@ -73,6 +76,39 @@ impl DbusHelper2 {
     ) -> zbus::fdo::Result<String> {
         self.activate(activation_json, Some(preview_json), header, emitter)
             .await
+    }
+
+    async fn extend_addresses(
+        &self,
+        extension_json: &str,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<String> {
+        let uid = self
+            .caller_uid(header.sender().map(|sender| sender.as_str()))
+            .await?;
+        let started = self.started;
+        let result = self
+            .core
+            .extend_addresses(extension_json, uid, move || {
+                capture_system_topology()
+                    .map(|snapshot| (snapshot, started.elapsed()))
+                    .map_err(|error| error.to_string())
+            })
+            .await;
+        match result {
+            Ok(response) => {
+                if !response.added.is_empty() {
+                    announce(&emitter, &response.status).await;
+                }
+                serialize_response(&response)
+            }
+            Err(error) => {
+                // A full channel already holds a wake-up.
+                let _ = self.monitor.try_send(MonitorEvent::Changed);
+                Err(to_fdo_error(error))
+            }
+        }
     }
 
     async fn restore_runtime(
@@ -275,8 +311,11 @@ impl RuntimeRefresher for HelperRefresher {
 
 /// Subscribes to kernel notifications before the initial snapshot, which also
 /// resumes a journaled runtime after a helper restart.
-async fn run_runtime_monitor(refresher: Arc<HelperRefresher>) {
-    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+async fn run_runtime_monitor(
+    refresher: Arc<HelperRefresher>,
+    sender: tokio::sync::mpsc::Sender<MonitorEvent>,
+    receiver: tokio::sync::mpsc::Receiver<MonitorEvent>,
+) {
     let start_forwarder = move || {
         tokio::spawn(forward_kernel_notifications(sender.clone()));
     };
@@ -499,21 +538,24 @@ async fn run_dbus_service() -> zbus::Result<()> {
         authorizer: authorizer.clone(),
         cgroups: ApplicationCgroupManager::system(),
     };
+    let (monitor, events) = tokio::sync::mpsc::channel(1);
     let helper2 = DbusHelper2 {
         core: Arc::clone(&core),
         authorizer,
         cgroups: ApplicationCgroupManager::system(),
         started,
+        monitor: monitor.clone(),
     };
     connection.object_server().at(OBJECT_PATH, helper).await?;
     connection.object_server().at(OBJECT_PATH, helper2).await?;
     connection.request_name(BUS_NAME).await?;
-    tokio::spawn(run_runtime_monitor(Arc::new(HelperRefresher {
+    let refresher = HelperRefresher {
         core,
         connection: connection.clone(),
         started,
         last: Mutex::new(None),
-    })));
+    };
+    tokio::spawn(run_runtime_monitor(Arc::new(refresher), monitor, events));
     std::future::pending::<()>().await;
     Ok(())
 }
@@ -556,6 +598,12 @@ enum RootIntegrationRequest {
     RestoreRuntime {
         receipt: String,
         uid: u32,
+    },
+    /// Test-only: an address extension with an explicit caller and clock.
+    ExtendAddresses {
+        extension_json: String,
+        uid: u32,
+        now_ms: u64,
     },
     Exit,
 }
@@ -680,6 +728,19 @@ async fn run_root_integration_stdio() -> Result<(), Box<dyn std::error::Error>> 
             },
             Ok(RootIntegrationRequest::RestoreRuntime { receipt, uid }) => service
                 .restore_runtime(Some(TEST_SENDER), receipt, uid)
+                .await
+                .map(|response| serde_json::json!({"ok": response}))
+                .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()})),
+            Ok(RootIntegrationRequest::ExtendAddresses {
+                extension_json,
+                uid,
+                now_ms,
+            }) => service
+                .extend_addresses(&extension_json, uid, move || {
+                    capture_system_topology()
+                        .map(|snapshot| (snapshot, std::time::Duration::from_millis(now_ms)))
+                        .map_err(|error| error.to_string())
+                })
                 .await
                 .map(|response| serde_json::json!({"ok": response}))
                 .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()})),

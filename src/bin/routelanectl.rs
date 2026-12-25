@@ -150,6 +150,12 @@ fn acknowledgement_reasons(
                 .to_owned(),
         );
     }
+    if profile.routing.automatic_addresses && profile.rules.iter().any(|rule| rule.routes_site()) {
+        reasons.push(
+            "automatic addresses let new public addresses of routed sites join their rules without another approval"
+                .to_owned(),
+        );
+    }
     let total = preview.warnings.len();
     for warning in preview.warnings.iter().take(LISTED_WARNINGS) {
         reasons.push(match warning {

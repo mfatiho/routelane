@@ -17,6 +17,7 @@ use crate::ui::application_row::{
     application_action_request, create_compact_application_row, ApplicationAction,
     CompactApplicationRow,
 };
+use crate::ui::automatic_addresses::AutomaticAddresses;
 use crate::ui::confirm::{confirm_destructive_action, confirm_destructive_action_with_label};
 use crate::ui::connections::ConnectionsPage;
 use crate::ui::controller::UiController;
@@ -191,6 +192,7 @@ struct WindowUi {
     /// The daemon's last reported copy of the selected profile.
     daemon_copy: RefCell<Option<Profile>>,
     rules: ListPage,
+    automatic_addresses: AutomaticAddresses,
     applications: ListPage,
     connections: ConnectionsPage,
     catalog: RefCell<DesktopCatalog>,
@@ -394,6 +396,7 @@ impl WindowUi {
             paragraphs.push(match reason {
                 ActivationReason::Migrated => texts.impact_migrated.to_owned(),
                 ActivationReason::UsePrimary => texts.impact_use_primary.to_owned(),
+                ActivationReason::AutomaticAddresses => texts.impact_automatic_addresses.to_owned(),
                 ActivationReason::Warning(RoutingWarning::LocalNetworkRule {
                     rule_id,
                     network,
@@ -983,6 +986,7 @@ impl WindowUi {
             .set_enabled(session.config_writable() && !session.is_busy() && !system_busy);
         self.rules.add.set_sensitive(editable);
         self.rules.group.set_sensitive(editable);
+        self.automatic_addresses.update(&profile, editable);
         self.applications.add.set_sensitive(editable);
         for rule in &profile.rules {
             if let Some(row) = self.app_rows.borrow().get(&rule.id) {
@@ -1264,6 +1268,8 @@ fn build_window_with_repository(
     window.add_action(&about);
     let overview = Overview::new(texts);
     let rules = ListPage::new(texts, Section::Rules);
+    let automatic_addresses = AutomaticAddresses::new(texts);
+    rules.body.append(&automatic_addresses.root);
     let applications = ListPage::new(texts, Section::Applications);
     let weak_slot = Rc::new(RefCell::new(Weak::<WindowUi>::new()));
     let save_slot = weak_slot.clone();
@@ -1306,6 +1312,7 @@ fn build_window_with_repository(
         loaded_from_file,
         daemon_copy: RefCell::new(None),
         rules,
+        automatic_addresses,
         applications,
         connections,
         catalog: RefCell::new(DesktopCatalog::default()),
@@ -1396,6 +1403,20 @@ fn build_window_with_repository(
             }
         });
     }
+    let weak = Rc::downgrade(&ui);
+    ui.automatic_addresses.connect_changed(move |enabled| {
+        let weak = weak.clone();
+        // The switch is still changing; a refused save shows the old value.
+        glib::idle_add_local_once(move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut candidate = ui.profile.borrow().clone();
+                candidate.routing.automatic_addresses = enabled;
+                if !ui.save_profile(candidate) {
+                    ui.render();
+                }
+            }
+        });
+    });
     let weak = Rc::downgrade(&ui);
     ui.preferences.connect_activate(move |_, _| {
         if let Some(ui) = weak.upgrade() {
@@ -3011,6 +3032,7 @@ pub(crate) mod tests {
         window.destroy();
         drain();
         assert_saved_edits_survive_reopening(&app);
+        assert_automatic_addresses_are_opt_in(&app);
         assert_primary_selection_is_confirmed_cancel_safe_and_reopens(&app, texts);
         for language in [
             routelane::config::Language::Tr,
@@ -4860,6 +4882,84 @@ pub(crate) mod tests {
         assert_eq!(shown(Some("Edited"), &["Applied", "Applied"]), "Edited");
         // Another client's change is still adopted when nothing differs here.
         assert_eq!(shown(Some("Applied"), &["Applied", "From CLI"]), "From CLI");
+    }
+
+    /// The switch belongs to the profile: it is shown only when it can do
+    /// something, saved without activating, and restored on reopening.
+    fn assert_automatic_addresses_are_opt_in(app: &adw::Application) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("config.json");
+        let site = Rule {
+            id: "site".into(),
+            enabled: true,
+            priority: 1,
+            source: RuleSource::Any,
+            target: routelane::domain::RuleTarget::Domain("site.example".into()),
+            action: RuleAction::Block,
+        };
+        let saved = || {
+            ConfigRepository::new(&path).load().unwrap().profiles[0]
+                .routing
+                .automatic_addresses
+        };
+        for (action, visible) in [(RuleAction::Block, false), (RuleAction::Direct, true)] {
+            let mut document = ConfigV4::default();
+            let mut profile = empty_default_profile();
+            profile.rules = vec![Rule {
+                action,
+                ..site.clone()
+            }];
+            document.profiles.push(profile);
+            ConfigRepository::new(&path).save(&document).unwrap();
+            let (sender, requests) = async_channel::unbounded();
+            let (events, receiver) = async_channel::unbounded();
+            let window =
+                build_window_with_repository(app, sender, receiver, ConfigRepository::new(&path));
+            events
+                .try_send(DaemonToUi::ConnectionEstablished { epoch: 1 })
+                .unwrap();
+            events
+                .try_send(DaemonToUi::Snapshot {
+                    epoch: 1,
+                    status: DaemonStatus {
+                        generation: 0,
+                        event_sequence: 0,
+                        health: HealthReport::inactive(),
+                        desired_profile_id: None,
+                        applied_profile_id: None,
+                        last_error: None,
+                        primary: Default::default(),
+                    },
+                    profiles: vec![],
+                })
+                .unwrap();
+            drain();
+            answer_initial_overview_reads(&requests, &events);
+            LAST_UI.with(|slot| {
+                slot.borrow()
+                    .upgrade()
+                    .unwrap()
+                    .shell
+                    .select(Section::Rules)
+            });
+            drain();
+            let switch = find_named(window.upcast_ref(), "automatic-addresses")
+                .unwrap()
+                .downcast::<gtk::Switch>()
+                .unwrap();
+            assert_eq!(switch.is_mapped(), visible);
+            assert!(!switch.is_active(), "off by default");
+            if visible {
+                switch.set_active(true);
+                drain();
+                wait_for(saved);
+                wait_for(|| switch.is_active() && switch.is_sensitive());
+                screenshot(&window, "rules-automatic-addresses.png");
+            }
+            assert!(requests.try_recv().is_err(), "saving activates nothing");
+            window.destroy();
+            drain();
+        }
     }
 
     fn assert_primary_selection_is_confirmed_cancel_safe_and_reopens(

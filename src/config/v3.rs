@@ -52,6 +52,7 @@ impl From<ProfileV3> for Profile {
                 primary: old.routing.primary,
                 backups: old.routing.backups,
                 automatic_failover: old.routing.automatic_failover,
+                automatic_addresses: false,
             },
         }
     }

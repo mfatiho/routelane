@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use routelane::backend::{
-    compile_profile, policy_hash, CleanupResponse, CompiledTarget, DestinationExit, FamilyExit,
-    InspectResponse, KernelPlan, KernelSnapshot, OrphanRecoveryResponse, ResolutionSnapshot,
-    RestoreResponse, RuntimeActivation, RuntimeApplyResponse, RuntimeGrant, RuntimePhase,
-    RuntimeStatus, SnapshotInput, TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
+    compile_profile, policy_hash, AddressExtension, AddressExtensionResponse, CleanupResponse,
+    CompiledTarget, DestinationExit, FamilyExit, InspectResponse, KernelPlan, KernelSnapshot,
+    OrphanRecoveryResponse, ResolutionSnapshot, RestoreResponse, RuntimeActivation,
+    RuntimeApplyResponse, RuntimeGrant, RuntimePhase, RuntimeStatus, SnapshotInput,
+    TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
 };
 use routelane::daemon::{
     ConfigRepository, DaemonError, DaemonService, PrivilegedHelperClient, ResolutionProvider,
@@ -62,6 +63,11 @@ struct HelperState {
     announced: Vec<RuntimeStatus>,
     /// Owned kernel resources are left without a journaled plan.
     orphaned: bool,
+    /// What was activated, for an extension of the same policy.
+    activation: Option<RuntimeActivation>,
+    /// Addresses the daemon asked to add, in order.
+    extensions: Vec<Vec<String>>,
+    refuse_extension: bool,
 }
 
 /// Helper2 emulation: compiles and owns the plan, issues receipts.
@@ -161,6 +167,7 @@ impl PrivilegedHelperClient for RuntimeHelper {
             last_error: None,
             failback_in_ms: None,
         };
+        state.activation = Some(activation.clone());
         state.live = Some(plan.clone());
         let armed = state.runtime.clone();
         state.announced.push(armed);
@@ -168,6 +175,43 @@ impl PrivilegedHelperClient for RuntimeHelper {
             status: state.runtime.clone(),
             plan,
             rollback_receipt: format!("receipt-{generation}"),
+        })
+    }
+
+    async fn extend_addresses(
+        &self,
+        extension: &AddressExtension,
+    ) -> Result<AddressExtensionResponse, DaemonError> {
+        let mut state = self.0.lock().unwrap();
+        let mut activation = state.activation.clone().expect("armed policy");
+        let mut asked = Vec::new();
+        for rule in &activation.profile.rules {
+            if let Some(added) = extension.addresses.addresses(&rule.id) {
+                asked.extend(added.iter().map(|a| format!("{} {a}", rule.id.as_str())));
+                let mut all = activation.resolutions.addresses(&rule.id).unwrap().to_vec();
+                all.extend(added);
+                activation.resolutions.insert(rule.id.clone(), all);
+            }
+        }
+        state.extensions.push(asked);
+        let generation = state.live.as_ref().unwrap().generation;
+        if state.refuse_extension || extension.expected_generation != generation {
+            return Err(DaemonError::helper("extension refused"));
+        }
+        let plan = compile_profile(
+            &activation.profile,
+            &TopologySnapshot::empty(),
+            &activation.resolutions,
+            generation + 1,
+        )
+        .unwrap();
+        // The grant still names the policy the user approved.
+        state.runtime.generation = plan.generation;
+        state.activation = Some(activation);
+        state.live = Some(plan);
+        Ok(AddressExtensionResponse {
+            status: state.runtime.clone(),
+            added: extension.addresses.clone(),
         })
     }
 
@@ -462,6 +506,98 @@ async fn dns_warning_names_only_domains_with_unrouted_addresses() {
     set(&["192.0.2.1/32"], &["192.0.2.2/32"]);
     service.check_domain_answers().await;
     assert_eq!(status(&service).await.health.diagnostics, vec![]);
+}
+
+/// One site sent to the primary, one blocked.
+fn site_profile(automatic: bool) -> Profile {
+    let mut profile = profile();
+    let rule = profile.rules.remove(0);
+    for (id, action) in [("open", RuleAction::Direct), ("shut", RuleAction::Block)] {
+        profile.rules.push(Rule {
+            id: id.into(),
+            target: RuleTarget::Domain(format!("{id}.example")),
+            action,
+            ..rule.clone()
+        });
+    }
+    profile.routing.automatic_addresses = automatic;
+    profile
+}
+
+#[tokio::test]
+async fn automatic_addresses_join_an_opted_in_site_without_a_warning() {
+    let answers = Answers::default();
+    let set = |open: &[&'static str], shut: &[&'static str]| {
+        *answers.0.lock().unwrap() = vec![("open", open.to_vec()), ("shut", shut.to_vec())];
+    };
+    set(&["203.0.113.1/32"], &["203.0.113.2/32"]);
+    let helper = RuntimeHelper::default();
+    let service = DaemonService::new(
+        EmptyTopology,
+        answers.clone(),
+        helper.clone(),
+        MemoryConfig::default(),
+    )
+    .unwrap();
+    service.apply_profile(site_profile(true)).await.unwrap();
+    let grant = service.state().await.primary.grant;
+
+    // A captive portal's private answer is never offered.
+    set(&["203.0.113.7/32", "10.0.0.1/32"], &["203.0.113.2/32"]);
+    service.check_domain_answers().await;
+    assert_eq!(
+        helper.0.lock().unwrap().extensions,
+        [["open 203.0.113.7/32"]]
+    );
+    set(&["203.0.113.7/32"], &["203.0.113.2/32"]);
+    service.check_domain_answers().await;
+    let after = status(&service).await;
+    assert_eq!(after.health.diagnostics, vec![]);
+    assert_eq!(after.generation, 2);
+    assert_eq!(after.applied_profile_id, Some(ProfileId::from("default")));
+    assert_eq!(after.primary.grant, grant);
+    // Covered now: nothing more is asked for.
+    assert_eq!(helper.0.lock().unwrap().extensions.len(), 1);
+
+    // A blocked site is never extended; the user hears about it instead.
+    set(&["203.0.113.7/32"], &["203.0.113.9/32"]);
+    service.check_domain_answers().await;
+    assert_eq!(helper.0.lock().unwrap().extensions.len(), 1);
+    let [warning] = &status(&service).await.health.diagnostics[..] else {
+        panic!("expected one warning");
+    };
+    assert_eq!(warning.domains, ["shut.example"]);
+}
+
+#[tokio::test]
+async fn a_new_address_is_only_reported_when_it_cannot_be_added() {
+    for (automatic, asked) in [(false, 0), (true, 1)] {
+        let answers = Answers::default();
+        let set = |open: &'static str| {
+            *answers.0.lock().unwrap() =
+                vec![("open", vec![open]), ("shut", vec!["203.0.113.2/32"])];
+        };
+        set("203.0.113.1/32");
+        let helper = RuntimeHelper::default();
+        helper.0.lock().unwrap().refuse_extension = true;
+        let service = DaemonService::new(
+            EmptyTopology,
+            answers.clone(),
+            helper.clone(),
+            MemoryConfig::default(),
+        )
+        .unwrap();
+        service
+            .apply_profile(site_profile(automatic))
+            .await
+            .unwrap();
+        set("203.0.113.7/32");
+        service.check_domain_answers().await;
+        assert_eq!(helper.0.lock().unwrap().extensions.len(), asked);
+        let after = status(&service).await;
+        assert_eq!(after.generation, 1);
+        assert_eq!(after.health.diagnostics[0].domains, ["open.example"]);
+    }
 }
 
 /// Two DNS servers that disagree about a name must not make every reapply

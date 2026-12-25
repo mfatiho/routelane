@@ -13,11 +13,11 @@ use tokio::sync::{broadcast, Mutex};
 
 use crate::application::{is_sandbox_launcher, matching_processes, RunningProcess};
 use crate::backend::{
-    check_application_blocks, destination_exit, policy_hash, routing_preview, AppliedKernelState,
-    ApplyResponse, CleanupResponse, DestinationExit, InspectResponse, KernelPlan,
-    OrphanRecoveryResponse, PlanError, PlanHash, ResolutionSnapshot, RestoreResponse,
-    RoutingPreview, RuntimeActivation, RuntimeApplyResponse, RuntimePhase, RuntimeStatus,
-    TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
+    check_application_blocks, destination_exit, is_public_address, policy_hash, routing_preview,
+    AddressExtension, AddressExtensionResponse, AppliedKernelState, ApplyResponse, CleanupResponse,
+    DestinationExit, InspectResponse, KernelPlan, OrphanRecoveryResponse, PlanError, PlanHash,
+    ResolutionSnapshot, RestoreResponse, RoutingPreview, RuntimeActivation, RuntimeApplyResponse,
+    RuntimePhase, RuntimeStatus, TopologySnapshot, RUNTIME_PROTOCOL_VERSION,
 };
 use crate::dns::{periodic::resolve_domain, resolved::interface_answers};
 use crate::domain::{
@@ -190,6 +190,14 @@ pub trait PrivilegedHelperClient: Send + Sync {
         _preview: &RoutingPreview,
     ) -> Result<RuntimeApplyResponse, DaemonError> {
         self.activate_runtime(activation).await
+    }
+    /// Adds resolved addresses to the armed policy, if it allows that. Asks
+    /// for no authorization.
+    async fn extend_addresses(
+        &self,
+        _extension: &AddressExtension,
+    ) -> Result<AddressExtensionResponse, DaemonError> {
+        Err(DaemonError::protocol_mismatch())
     }
     async fn restore_runtime(&self, _receipt: &str) -> Result<RuntimeStatus, DaemonError> {
         Err(DaemonError::protocol_mismatch())
@@ -1086,37 +1094,30 @@ where
         Ok(())
     }
 
-    /// Observe DNS rotation without silently extending the authorized IPs.
+    /// Observes DNS rotation. New addresses join the active rules only when
+    /// the user approved a profile that allows it; otherwise they are reported.
     pub async fn check_domain_answers(&self) {
-        let (profile, plan, generation, policy) = {
-            let state = self.state.lock().await;
-            let (Some(profile), Some(applied), Some(grant)) =
-                (&state.applied_profile, &state.applied, &state.primary.grant)
-            else {
-                return;
-            };
-            if state.primary.phase != RuntimePhase::Armed
-                || !profile
-                    .rules
-                    .iter()
-                    .any(|rule| rule.enabled && matches!(rule.target, RuleTarget::Domain(_)))
-            {
-                return;
-            }
-            (
-                profile.clone(),
-                applied.plan().clone(),
-                state.generation,
-                grant.policy_hash,
-            )
+        let Some(mut armed) = self.armed_domain_policy().await else {
+            return;
         };
         // Never hold the mutation lock during host resolution.
-        let warning = match self.resolutions.snapshot(&profile).await {
+        let answers = self.resolutions.snapshot(&armed.profile).await;
+        if let Ok(answers) = &answers {
+            self.observed.lock().await.record(&armed.profile, answers);
+            if self.add_new_addresses(&armed, answers).await {
+                let Some(extended) = self.armed_domain_policy().await else {
+                    return;
+                };
+                armed = extended;
+            }
+        }
+        let warning = match answers {
             Ok(answers) => {
-                self.observed.lock().await.record(&profile, &answers);
                 // Rotating answers that the active rules still cover change
                 // nothing; only an address outside them is worth a notice.
-                let unrouted = plan.unrouted_domain_addresses(&profile, &answers);
+                let unrouted = armed
+                    .plan
+                    .unrouted_domain_addresses(&armed.profile, &answers);
                 (!unrouted.is_empty()).then(|| {
                     let detail = unrouted
                         .iter()
@@ -1150,21 +1151,87 @@ where
         };
         let _mutation = self.mutation.lock().await;
         let mut state = self.state.lock().await;
-        if state.generation != generation
-            || state.primary.phase != RuntimePhase::Armed
-            || state.primary.grant.as_ref().map(|grant| grant.policy_hash) != Some(policy)
-            || state.applied_profile.as_ref() != Some(&profile)
-            || state.dns_warning == warning
-        {
+        if !armed.is_current(&state) || state.dns_warning == warning {
             return;
         }
         state.dns_warning = warning;
         let sequence = advance_event_sequence(&mut state);
         let _ = self.events.send(DaemonEvent::StateChanged {
             sequence,
-            generation,
+            generation: armed.generation,
             health: state.with_dns_warning(state.health.clone()),
         });
+    }
+
+    /// The armed policy, if it routes any site by name.
+    async fn armed_domain_policy(&self) -> Option<ArmedPolicy> {
+        let state = self.state.lock().await;
+        let profile = state.applied_profile.as_ref()?;
+        let routes_domains = profile
+            .rules
+            .iter()
+            .any(|rule| rule.enabled && matches!(rule.target, RuleTarget::Domain(_)));
+        (routes_domains && state.primary.phase == RuntimePhase::Armed).then_some(())?;
+        Some(ArmedPolicy {
+            profile: profile.clone(),
+            plan: state.applied.as_ref()?.plan().clone(),
+            generation: state.generation,
+            policy: state.primary.grant.as_ref()?.policy_hash,
+        })
+    }
+
+    /// Offers uncovered addresses to the helper, which decides what may join.
+    /// True when the active policy changed. A refusal is no failure for the
+    /// user: the addresses are then reported as before.
+    async fn add_new_addresses(&self, armed: &ArmedPolicy, answers: &ResolutionSnapshot) -> bool {
+        if !armed.profile.routing.automatic_addresses {
+            return false;
+        }
+        let mut addresses = ResolutionSnapshot::empty();
+        for (rule, mut missing) in armed.plan.unrouted_rule_addresses(&armed.profile, answers) {
+            missing.retain(|address| is_public_address(address.addr()));
+            if rule.routes_site() && !missing.is_empty() {
+                addresses.insert(rule.id.clone(), missing);
+            }
+        }
+        if addresses.is_empty() {
+            return false;
+        }
+        let _mutation = self.mutation.lock().await;
+        if !armed.is_current(&*self.state.lock().await) {
+            return false;
+        }
+        let extension = AddressExtension {
+            protocol_version: RUNTIME_PROTOCOL_VERSION,
+            expected_generation: armed.generation,
+            addresses,
+        };
+        let added = match self.helper.extend_addresses(&extension).await {
+            Ok(response) => response.added,
+            Err(error) => {
+                eprintln!("routelane daemon could not add new site addresses: {error}");
+                return false;
+            }
+        };
+        if added.is_empty() {
+            return false;
+        }
+        self.follow_runtime_locked(None).await;
+        let mut count = 0;
+        let mut domains = Vec::new();
+        for rule in &armed.profile.rules {
+            if let (RuleTarget::Domain(domain), Some(new)) =
+                (&rule.target, added.addresses(&rule.id))
+            {
+                count += new.len();
+                domains.push(domain.clone());
+            }
+        }
+        domains.sort();
+        domains.dedup();
+        self.record_usage(EventKind::AddressesAdded { domains, count })
+            .await;
+        true
     }
 
     /// A helper `RuntimeChanged` announcement (or a resync after the helper
@@ -1851,6 +1918,23 @@ where
     }
 }
 
+/// What a DNS check was started for; a later answer applies only to that.
+struct ArmedPolicy {
+    profile: Profile,
+    plan: KernelPlan,
+    generation: u64,
+    policy: PlanHash,
+}
+
+impl ArmedPolicy {
+    fn is_current(&self, state: &DaemonState) -> bool {
+        state.generation == self.generation
+            && state.primary.phase == RuntimePhase::Armed
+            && state.primary.grant.as_ref().map(|grant| grant.policy_hash) == Some(self.policy)
+            && state.applied_profile.as_ref() == Some(&self.profile)
+    }
+}
+
 struct VerifiedRuntime {
     plan: KernelPlan,
     health: HealthReport,
@@ -2063,6 +2147,22 @@ impl PrivilegedHelperClient for SystemPrivilegedHelperClient {
             .map_err(|error| runtime_call_error("ActivateRuntime", error))?;
         serde_json::from_str(&response_json).map_err(|error| {
             DaemonError::helper(format!("decode ActivateRuntime response: {error}"))
+        })
+    }
+
+    async fn extend_addresses(
+        &self,
+        extension: &AddressExtension,
+    ) -> Result<AddressExtensionResponse, DaemonError> {
+        let extension_json = serde_json::to_string(extension)
+            .map_err(|error| DaemonError::helper(format!("encode addresses: {error}")))?;
+        let proxy = self.runtime_proxy().await?;
+        let response_json: String = proxy
+            .call("ExtendAddresses", &(extension_json.as_str(),))
+            .await
+            .map_err(|error| runtime_call_error("ExtendAddresses", error))?;
+        serde_json::from_str(&response_json).map_err(|error| {
+            DaemonError::helper(format!("decode ExtendAddresses response: {error}"))
         })
     }
 

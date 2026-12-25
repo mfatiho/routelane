@@ -29,6 +29,11 @@ pub enum EventKind {
     RuleApplied {
         rule_id: RuleId,
     },
+    /// Sites whose new addresses joined their rules without another approval.
+    AddressesAdded {
+        domains: Vec<String>,
+        count: usize,
+    },
     Failover {
         from: Option<LaneId>,
         to: LaneId,
@@ -87,7 +92,7 @@ impl EventKind {
             | Self::ProfileDeactivated
             | Self::Failover { .. }
             | Self::Failback { .. } => EventCategory::Transitions,
-            Self::RuleApplied { .. } => EventCategory::Rules,
+            Self::RuleApplied { .. } | Self::AddressesAdded { .. } => EventCategory::Rules,
             Self::QuotaWarning { .. } | Self::QuotaFull { .. } => EventCategory::Quota,
         }
     }

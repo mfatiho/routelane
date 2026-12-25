@@ -3,11 +3,10 @@
 //! name whose DNS servers disagree does not warn again after every reapply.
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 
 use ipnet::IpNet;
 
-use crate::backend::ResolutionSnapshot;
+use crate::backend::{is_public_address, ResolutionSnapshot};
 use crate::domain::{Profile, RuleId, RuleTarget};
 
 /// Newest addresses kept per domain.
@@ -29,7 +28,7 @@ impl ObservedAnswers {
         self.latest.clear();
         for (rule_id, domain) in domain_rules(profile) {
             for address in answers.addresses(rule_id).unwrap_or_default() {
-                if is_public(address.addr()) {
+                if is_public_address(address.addr()) {
                     remember(&mut self.latest, domain, *address);
                     remember(&mut self.since_apply, domain, *address);
                 }
@@ -92,35 +91,10 @@ fn remember(addresses: &mut Addresses, domain: &str, address: IpNet) {
     }
 }
 
-/// A captive portal or filter may briefly answer with a local address. Only
-/// the current answer may name one; it is never carried into a later apply.
-fn is_public(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || (a == 100 && (64..128).contains(&b)))
-        }
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_public(IpAddr::V4(v4)),
-            None => {
-                !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || v6.is_unique_local()
-                    || v6.is_unicast_link_local())
-            }
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+
     use super::*;
     use crate::domain::{Rule, RuleAction, RuleSource};
 

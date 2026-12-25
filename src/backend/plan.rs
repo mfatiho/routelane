@@ -34,29 +34,43 @@ pub struct KernelPlan {
 impl KernelPlan {
     /// Current addresses of enabled domain rules that this plan does not send
     /// where the rule asks. Addresses that only disappeared are not a gap.
+    pub(crate) fn unrouted_rule_addresses<'a>(
+        &self,
+        profile: &'a Profile,
+        answers: &ResolutionSnapshot,
+    ) -> Vec<(&'a Rule, Vec<IpNet>)> {
+        profile
+            .rules
+            .iter()
+            .filter(|rule| rule.enabled && matches!(rule.target, RuleTarget::Domain(_)))
+            .filter_map(|rule| {
+                let missing = answers
+                    .addresses(&rule.id)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|address| !self.routes_domain_address(profile, rule, address))
+                    .copied()
+                    .collect::<Vec<_>>();
+                (!missing.is_empty()).then_some((rule, missing))
+            })
+            .collect()
+    }
+
+    /// The same gap by domain name.
     pub(crate) fn unrouted_domain_addresses(
         &self,
         profile: &Profile,
         answers: &ResolutionSnapshot,
     ) -> BTreeMap<String, Vec<IpNet>> {
         let mut unrouted = BTreeMap::<String, Vec<IpNet>>::new();
-        for rule in profile.rules.iter().filter(|rule| rule.enabled) {
+        for (rule, missing) in self.unrouted_rule_addresses(profile, answers) {
             let RuleTarget::Domain(domain) = &rule.target else {
                 continue;
             };
-            let missing = answers
-                .addresses(&rule.id)
-                .unwrap_or_default()
-                .iter()
-                .filter(|address| !self.routes_domain_address(profile, rule, address))
-                .copied()
-                .collect::<Vec<_>>();
-            if !missing.is_empty() {
-                let known = unrouted.entry(domain.clone()).or_default();
-                known.extend(missing);
-                known.sort_unstable();
-                known.dedup();
-            }
+            let known = unrouted.entry(domain.clone()).or_default();
+            known.extend(missing);
+            known.sort_unstable();
+            known.dedup();
         }
         unrouted
     }
@@ -84,6 +98,17 @@ impl KernelPlan {
                 lane.id == *id && lane.failure_policy == LaneFailurePolicy::Inactive
             }));
         covered || switched_off
+    }
+
+    /// Whether the two plans differ in nothing but their generation and rules,
+    /// so that one ruleset can replace the other without touching a route.
+    pub(crate) fn differs_only_in_rules(&self, other: &Self) -> bool {
+        let without_rules = |plan: &Self| Self {
+            generation: 0,
+            rules: vec![],
+            ..plan.clone()
+        };
+        without_rules(self) == without_rules(other)
     }
 
     pub fn content_hash(&self) -> PlanHash {
@@ -214,8 +239,30 @@ impl ResolutionSnapshot {
         self.rules.insert(rule_id, addresses);
     }
 
-    pub(crate) fn addresses(&self, rule_id: &RuleId) -> Option<&[IpNet]> {
+    pub fn addresses(&self, rule_id: &RuleId) -> Option<&[IpNet]> {
         self.rules.get(rule_id).map(Vec::as_slice)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&RuleId, &[IpNet])> {
+        self.rules
+            .iter()
+            .map(|(id, addresses)| (id, addresses.as_slice()))
+    }
+
+    /// Both snapshots' addresses, sorted and without repeats.
+    pub(crate) fn merged(&self, other: &Self) -> Self {
+        let mut merged = self.clone();
+        for (id, addresses) in &other.rules {
+            let known = merged.rules.entry(id.clone()).or_default();
+            known.extend(addresses);
+            known.sort_unstable();
+            known.dedup();
+        }
+        merged
     }
 }
 

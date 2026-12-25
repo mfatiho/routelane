@@ -18,6 +18,11 @@ pub struct RoutingPolicy {
     pub primary: PrimarySelection,
     pub backups: Vec<LaneId>,
     pub automatic_failover: bool,
+    /// Lets new public addresses of sites that have a route rule join that
+    /// rule without another approval. Omitted while off, so existing policies
+    /// keep their exact serialized identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic_addresses: bool,
 }
 
 impl Default for RoutingPolicy {
@@ -27,6 +32,7 @@ impl Default for RoutingPolicy {
             primary: PrimarySelection::FollowSystemDefault,
             backups: Vec::new(),
             automatic_failover: true,
+            automatic_addresses: false,
         }
     }
 }

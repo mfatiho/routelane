@@ -1,3 +1,4 @@
+mod address_extension;
 mod cgroup;
 mod destination;
 mod inspect;
@@ -18,6 +19,8 @@ mod runtime_monitor;
 mod topology;
 mod transaction;
 
+pub(crate) use address_extension::is_public_address;
+pub use address_extension::{AddressExtension, AddressExtensionResponse, MAX_EXTENSION_JSON_BYTES};
 pub use cgroup::{
     application_cgroup_rule_ids, ApplicationCgroupManager, CgroupError, ProcessIdentity,
 };

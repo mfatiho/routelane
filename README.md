@@ -143,10 +143,24 @@ check completes. The system resolver supplies no TTL. An address that the
 active rules do not cover triggers an Overview warning naming the domain:
 **Reapply** to authorize a new snapshot. Answers that only lose addresses are
 ignored, and the warning does not change Connection Health. A failed lookup
-keeps the existing rules and is retried. Checks never change kernel policy.
+keeps the existing rules and is retried. Checks change kernel policy only when
+the applied profile allows automatic addresses.
 The preview for a reapply also adds the public addresses the daemon has seen for
 the same domains since the last apply (up to 32 per domain, kept in memory), so
 a domain whose DNS servers disagree does not warn again after every reapply.
+
+**Automatic addresses** (the switch at the end of the Rules page, or
+`routing.automatic_addresses`) is off by default. When a profile with it is
+applied, new addresses of its enabled Route and Direct domain rules join the
+same rule without another approval. The helper accepts public host addresses
+only, at most 64 per rule and 512 in total until the next apply, at least 30
+seconds apart, and only from the user who applied the profile. It adds no rule
+and no connection, never extends a Block rule, and skips an address that
+belongs to a connected network or that another rule treats differently; those
+are still reported. The helper cannot check that an address really belongs to
+the site: it trusts the DNS answers of the user's own daemon. Added addresses
+are listed in Events and do not survive a deactivation or reboot.
+
 A browser using a different resolver may still miss the applied addresses.
 Application affinity avoids depending on
 domain IP snapshots for new connections from supported host processes.
@@ -563,8 +577,9 @@ devices, and oversized files are rejected.
 }
 ```
 
-Every version-4 profile requires a `routing` object with all four fields;
-unknown fields are rejected. `unmatched_traffic` is `"PreserveSystem"` or
+Every version-4 profile requires a `routing` object with these four fields;
+unknown fields are rejected. The optional `automatic_addresses` is `false` when
+omitted. `unmatched_traffic` is `"PreserveSystem"` or
 `"UsePrimary"`, `primary` is either `"FollowSystemDefault"` or
 `{"Lane": "<lane-id>"}`, and `backups` lists the lane IDs the user approved
 for failover.

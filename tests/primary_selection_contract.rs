@@ -19,6 +19,7 @@ fn profile() -> Profile {
             primary: PrimarySelection::Lane("ethernet".into()),
             backups: vec!["vinn".into()],
             automatic_failover: true,
+            automatic_addresses: false,
         },
         lanes: [("ethernet", "eth0"), ("vinn", "usb0")]
             .into_iter()
@@ -260,6 +261,7 @@ fn default_lane_id_is_not_a_role() {
         primary: PrimarySelection::FollowSystemDefault,
         backups: vec!["default".into()],
         automatic_failover: true,
+        automatic_addresses: false,
     };
     let t = topology_case(true, true, true, true, "eth0", 3);
     let mut selector = PrimarySelector::new(&p, &t);

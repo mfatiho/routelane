@@ -15,6 +15,7 @@ pub fn profile() -> Profile {
             primary: PrimarySelection::Lane("ethernet".into()),
             backups: vec!["vinn".into()],
             automatic_failover: true,
+            automatic_addresses: false,
         },
         lanes: [("ethernet", "eth0"), ("vinn", "usb0")]
             .into_iter()

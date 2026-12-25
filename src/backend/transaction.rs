@@ -56,6 +56,12 @@ pub trait KernelRunner {
     fn install_guard(&mut self, next: &KernelPlan) -> Result<(), RunnerError>;
     fn prepare_routes(&mut self, next: &KernelPlan) -> Result<(), RunnerError>;
     fn activate_nft(&mut self, next: &KernelPlan) -> Result<(), RunnerError>;
+    /// Replaces the whole ruleset in one atomic step, without a guard that
+    /// holds traffic back, when nothing else changes. `false` means that this
+    /// transition needs the guarded steps; nothing was changed then.
+    fn swap_rules(&mut self, _next: &KernelPlan) -> Result<bool, RunnerError> {
+        Ok(false)
+    }
     fn verify(&mut self, next: &KernelPlan) -> Result<(), RunnerError>;
     fn remove_generation(&mut self, generation: u64) -> Result<(), RunnerError>;
     fn remove_guard(&mut self) -> Result<(), RunnerError>;
@@ -242,6 +248,18 @@ fn transition_plan(
         None => detect_resource_conflicts(next, &snapshot),
     }
     .map_err(ApplyError::ResourceConflict)?;
+
+    let mut swapped = false;
+    run_mutating_stage(runner, current, ApplyStage::ActivateNft, |runner| {
+        swapped = runner.swap_rules(next)?;
+        Ok(())
+    })?;
+    if swapped {
+        run_mutating_stage(runner, current, ApplyStage::Verify, |runner| {
+            runner.verify(next)
+        })?;
+        return Ok(AppliedKernelState::from_plan(next));
+    }
 
     run_mutating_stage(runner, current, ApplyStage::InstallGuard, |runner| {
         runner.install_guard(next)

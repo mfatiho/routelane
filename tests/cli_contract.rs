@@ -781,6 +781,26 @@ async fn local_network_warning_requires_acknowledgement() {
 }
 
 #[tokio::test]
+async fn automatic_addresses_require_acknowledgement() {
+    let runtime = TempDir::new().unwrap();
+    let config = runtime.path().join("profile.json");
+    let site = r#"[{"id":"site","enabled":true,"priority":10,"source":"Any","target":{"Domain":"site.example"},"action":{"Route":"vpn"}}]"#;
+    let document = v4_profile_json("PreserveSystem", site).replace(
+        "\"automatic_failover\":true",
+        "\"automatic_failover\":true,\"automatic_addresses\":true",
+    );
+    write_private(&config, document);
+    let server = serve_sequence(runtime.path(), vec![preview_step("work", vec![])]).await;
+
+    let output = run_cli(runtime.path(), &["apply-profile", config.to_str().unwrap()]).await;
+
+    assert_eq!(server.await.unwrap(), 0);
+    assert_eq!(output.status.code(), Some(6));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("automatic addresses"), "stderr: {stderr}");
+}
+
+#[tokio::test]
 async fn use_primary_requires_acknowledgement() {
     let runtime = TempDir::new().unwrap();
     let config = runtime.path().join("profile.json");

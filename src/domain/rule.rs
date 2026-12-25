@@ -120,6 +120,16 @@ impl Rule {
         }
     }
 
+    /// Whether this rule sends a site, named by its domain, to a connection.
+    /// Only such a rule may gain addresses automatically: a block that grew
+    /// could cut off another site that shares the address.
+    pub fn routes_site(&self) -> bool {
+        self.enabled
+            && self.source == RuleSource::Any
+            && matches!(self.target, RuleTarget::Domain(_))
+            && !matches!(self.action, RuleAction::Block)
+    }
+
     pub fn execution_cmp(&self, other: &Self) -> Ordering {
         self.priority
             .cmp(&other.priority)

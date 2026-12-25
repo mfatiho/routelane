@@ -709,6 +709,17 @@ impl UiSession {
             return false;
         }
         self.accepted_revision = Some((status.generation, status.event_sequence));
+        // The helper moves on by itself after a failover or an added address.
+        // The same grant proves that the approved policy is still the one.
+        if let (Some((applied, _)), Some(before)) = (&mut self.applied_revision, &self.status) {
+            if *applied == before.generation
+                && status.generation > *applied
+                && before.primary.grant.is_some()
+                && before.primary.grant == status.primary.grant
+            {
+                *applied = status.generation;
+            }
+        }
         self.status = Some(status);
         true
     }
@@ -1221,6 +1232,54 @@ mod tests {
         });
         snapshot(&mut session, 8, true);
         session
+    }
+
+    /// A failover or an added address is a new generation of the same grant.
+    #[test]
+    fn a_generation_the_helper_made_itself_needs_no_reapply() {
+        let grant = |policy: &[u8]| routelane::backend::RuntimeGrant {
+            owner_uid: 1000,
+            boot_id: "boot".into(),
+            network_namespace: 1,
+            policy_hash: serde_json::from_value(serde_json::json!(policy)).unwrap(),
+            interfaces: Default::default(),
+        };
+        let granted = |generation, policy: &[u8]| {
+            let mut status = status(generation, true);
+            status.primary.grant = Some(grant(policy));
+            status
+        };
+        let approved = [1; 32];
+        let show = |s: &mut UiSession, status| {
+            s.handle_daemon(DaemonToUi::Snapshot {
+                epoch: 1,
+                status,
+                profiles: vec![],
+            });
+        };
+        let mut s = applied_session();
+        show(&mut s, granted(8, &approved));
+        assert!(!s.needs_reapply(&profile()));
+        let primary = granted(9, &approved).primary;
+        s.handle_daemon(DaemonToUi::Event {
+            epoch: 1,
+            event: DaemonEvent::PrimaryChanged {
+                sequence: 20,
+                generation: 9,
+                primary,
+            },
+        });
+        assert!(!s.needs_reapply(&profile()));
+        let mut later = granted(10, &approved);
+        later.event_sequence = 21;
+        show(&mut s, later);
+        assert!(!s.needs_reapply(&profile()));
+
+        // Another authorization is another policy.
+        let mut other = granted(11, &[2; 32]);
+        other.event_sequence = 22;
+        show(&mut s, other);
+        assert!(s.needs_reapply(&profile()));
     }
 
     #[test]

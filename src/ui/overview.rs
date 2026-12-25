@@ -154,8 +154,14 @@ fn attention_items(profile: &Profile, session: &UiSession, texts: Texts) -> Atte
                 }
                 domains => domains.join(", "),
             };
+            let mut text = format!("{subject}: {summary}");
+            if diagnostic.code == DiagnosticCode::DnsAnswersChanged
+                && !profile.routing.automatic_addresses
+            {
+                text = format!("{text} {}", texts.ux.dns_changed_automatic);
+            }
             result.items.push(AttentionItem {
-                text: format!("{subject}: {summary}"),
+                text,
                 action: match diagnostic.code {
                     DiagnosticCode::DnsAnswersChanged if active && !saved_changes => {
                         AttentionAction::Reapply
@@ -1105,8 +1111,19 @@ pub(crate) mod tests {
                 assert_eq!(attention.items.len(), 1);
                 assert_eq!(
                     attention.items[0].text,
-                    format!("{expected}{}", texts.ux.dns_changed)
+                    format!(
+                        "{expected}{} {}",
+                        texts.ux.dns_changed, texts.ux.dns_changed_automatic
+                    )
                 );
+                // Once chosen, the setting is not advertised any more.
+                let mut automatic = profile.clone();
+                automatic.routing.automatic_addresses = true;
+                let attention = attention_items(&automatic, &session, texts);
+                assert!(attention
+                    .items
+                    .iter()
+                    .any(|item| item.text == format!("{expected}{}", texts.ux.dns_changed)));
             }
         }
     }

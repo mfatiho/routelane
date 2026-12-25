@@ -4,6 +4,8 @@
 //! boot, network namespace, policy and the exact interfaces observed at that
 //! moment. Kernel events then only recompile that stored policy against fresh,
 //! grant-filtered topology; they can never add a lane, rule, UID or device.
+//! Only a policy that opted in may gain addresses for its own domain rules
+//! (see `address_extension`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -53,11 +55,22 @@ pub struct RuntimeRecord {
     pub grant: RuntimeGrant,
     pub profile: Profile,
     pub resolutions: ResolutionSnapshot,
+    /// Addresses added after the authorization (`address_extension`). Kept
+    /// apart from `resolutions`, so the grant still names what was approved.
+    #[serde(default, skip_serializing_if = "ResolutionSnapshot::is_empty")]
+    pub(crate) extended: ResolutionSnapshot,
     pub decision: PrimaryDecision,
     /// Do not recycle a retired mark while old conntrack entries may still
     /// name it. Older journals can recover the lower bound from the live plan.
     #[serde(default)]
     pub(crate) next_lane_slot: u32,
+}
+
+impl RuntimeRecord {
+    /// Everything the armed policy routes: approved plus added addresses.
+    pub(crate) fn routed_addresses(&self) -> ResolutionSnapshot {
+        self.resolutions.merged(&self.extended)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
